@@ -146,7 +146,10 @@ The tool exposes two configurable valves in Open WebUI:
 | Valve | Type | Default | Description |
 |---|---|---|---|
 | `proxy_url` | `str` | `""` | Proxy for yt-dlp extraction and stream HEAD checks. Schemes: `http://`, `https://`, `socks5://`. Credentials embeddable: `http://user:pass@host:port`. Empty = direct connection. |
-| `proxy_verify` | `bool` | `true` | Verify the proxy's TLS certificate. Set to `false` to trust a proxy with a self-signed / MITM certificate. |
+| `proxy_verify` | `bool` | `true` | Verify the proxy's TLS certificate. Set to `false` to disable verification entirely (self-signed / MITM proxy certificates). |
+| `proxy_ca_cert` | `str` | `""` | Proxy CA certificate to trust, instead of disabling verification. Paste the ASCII-armored PEM (one or more `-----BEGIN CERTIFICATE-----` blocks) or a path to an existing CA bundle file on the host. Ignored when `proxy_verify` is `false`. Empty = system trust store. |
+
+Certificate resolution: when `proxy_ca_cert` is pasted as PEM it is written to a temporary file and handed to yt-dlp (`cafile`) and httpx (`verify=<path>`), so verification still happens — but against the proxy's own CA. If the value is an existing filesystem path it is used directly. A value that is neither valid PEM nor an existing file makes the URL fail with an informative error instead of silently skipping verification.
 
 The proxy is used for **both** yt-dlp extraction (non-YouTube sites) and the httpx HEAD checks against direct MP4/HLS stream URLs. YouTube fast-path embeds make no network calls and are unaffected.
 

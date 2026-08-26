@@ -12,6 +12,7 @@ Covers:
   - HTTP errors  (401/403/404/410 from yt-dlp or stream HEAD)
 """
 
+import os
 from unittest.mock import patch
 
 import pytest
@@ -381,6 +382,7 @@ class TestProxySupport:
             ["https://vimeo.com/1084537"],
             "http://user:pass@proxy:8080",
             False,
+            "",
         )
 
     def test_proxy_forwarded_to_stream_check(self, direct_mp4_data):
@@ -391,7 +393,44 @@ class TestProxySupport:
             "https://player.vimeo.com/progressive_redirect/1084537/1080p.mp4",
             "socks5://proxy:1080",
             True,
+            "",
         )
+
+    def test_pem_ca_cert_resolved_and_forwarded(self, direct_mp4_data):
+        pem = "-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n"
+        with patch("video_embedder._run_ytdlp", return_value=(direct_mp4_data, None)) as m:
+            _process_url(
+                "https://vimeo.com/1084537",
+                proxy_url="http://proxy:8080",
+                proxy_ca_cert=pem,
+            )
+        args = m.call_args.args
+        assert args[0] == ["https://vimeo.com/1084537"]
+        assert args[1] == "http://proxy:8080"
+        assert args[2] is True
+        ca_path = args[3]
+        assert os.path.isfile(ca_path)
+        with open(ca_path) as f:
+            assert "-----BEGIN CERTIFICATE-----" in f.read()
+
+    def test_invalid_ca_cert_returns_error(self):
+        with patch("video_embedder._run_ytdlp", side_effect=AssertionError("must not be called")) as m:
+            result = _process_url(
+                "https://vimeo.com/1084537",
+                proxy_ca_cert="not-a-pem-or-file",
+            )
+        assert "error" in result
+        assert "proxy_ca_cert" in result["error"]
+        m.assert_not_called()
+
+    def test_ca_cert_ignored_when_verify_disabled(self, direct_mp4_data):
+        with patch("video_embedder._run_ytdlp", return_value=(direct_mp4_data, None)) as m:
+            _process_url(
+                "https://vimeo.com/1084537",
+                proxy_verify=False,
+                proxy_ca_cert="-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n",
+            )
+        assert m.call_args.args[3] == ""
 
     def test_iframe_path_does_not_stream_check_with_proxy(self, iframe_data):
         with patch("video_embedder._verify_stream",

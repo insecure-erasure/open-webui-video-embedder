@@ -1,5 +1,6 @@
 """Tests for utility functions — pure, no network."""
 
+import os
 import pytest
 from unittest.mock import patch
 
@@ -10,6 +11,7 @@ from video_embedder import (
     _get_best_direct_mp4,
     _get_youtube_id,
     _http_error_message,
+    _resolve_ca_bundle,
     _run_ytdlp,
     _verify_stream,
 )
@@ -124,6 +126,29 @@ class TestFormatDuration:
 
 # ── Proxy wiring (yt-dlp / httpx) ────────────────────────────────────────
 
+class TestResolveCaBundle:
+    def test_empty_returns_empty(self):
+        assert _resolve_ca_bundle("") == ""
+        assert _resolve_ca_bundle("   ") == ""
+
+    def test_pem_is_written_to_temp_file(self):
+        pem = "-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n"
+        path = _resolve_ca_bundle(pem)
+        assert os.path.isfile(path)
+        assert path.endswith(".pem")
+        with open(path) as f:
+            assert f.read() == pem.strip()
+
+    def test_existing_path_is_returned_as_is(self, tmp_path):
+        cafile = tmp_path / "ca.pem"
+        cafile.write_text("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n")
+        assert _resolve_ca_bundle(str(cafile)) == str(cafile)
+
+    def test_invalid_value_raises(self):
+        with pytest.raises(ValueError):
+            _resolve_ca_bundle("not-a-pem-or-file")
+
+
 class TestRunYtdlpProxy:
     def test_proxy_url_and_nocheckcertificate(self):
         with patch("video_embedder.YoutubeDL") as mock_ydl:
@@ -141,12 +166,21 @@ class TestRunYtdlpProxy:
         assert opts["proxy"] == "socks5://proxy:1080"
         assert "nocheckcertificate" not in opts
 
+    def test_ca_bundle_sets_cafile(self):
+        with patch("video_embedder.YoutubeDL") as mock_ydl:
+            mock_ydl.return_value.__enter__.return_value.extract_info.return_value = {"id": "x"}
+            _run_ytdlp(["https://example.com/v"], ca_bundle="/tmp/ca.pem")
+        opts = mock_ydl.call_args.args[0]
+        assert opts["cafile"] == "/tmp/ca.pem"
+        assert "nocheckcertificate" not in opts
+
     def test_no_proxy_adds_no_options(self):
         with patch("video_embedder.YoutubeDL") as mock_ydl:
             mock_ydl.return_value.__enter__.return_value.extract_info.return_value = {"id": "x"}
             _run_ytdlp(["https://example.com/v"])
         opts = mock_ydl.call_args.args[0]
         assert "proxy" not in opts
+        assert "cafile" not in opts
         assert "nocheckcertificate" not in opts
 
 
@@ -166,6 +200,13 @@ class TestVerifyStreamProxy:
         _, kwargs = mock_client.call_args
         assert kwargs["proxy"] is None
         assert kwargs["verify"] is True
+
+    def test_ca_bundle_used_as_verify_path(self):
+        with patch("video_embedder.httpx.Client") as mock_client:
+            mock_client.return_value.__enter__.return_value.head.return_value.status_code = 200
+            _verify_stream("https://cdn.example.com/v.mp4", ca_bundle="/tmp/ca.pem")
+        _, kwargs = mock_client.call_args
+        assert kwargs["verify"] == "/tmp/ca.pem"
 
 
 # ── Format selection ──────────────────────────────────────────────────────

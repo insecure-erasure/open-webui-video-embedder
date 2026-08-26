@@ -12,7 +12,9 @@ import asyncio
 import html
 import logging
 import math
+import os
 import re
+import tempfile
 
 import httpx
 from pydantic import BaseModel, Field
@@ -125,8 +127,32 @@ def _get_youtube_id(url: str) -> str | None:
 #  Utilities
 # ──────────────────────────────────────────────
 
+def _resolve_ca_bundle(cert: str) -> str:
+    """Resolve the `proxy_ca_cert` valve to a CA bundle path for TLS verification.
+
+    Accepts either:
+      - ASCII-armored PEM (one or more `-----BEGIN CERTIFICATE-----` blocks),
+        which is written to a temporary file and its path returned; or
+      - a filesystem path to an existing CA bundle on the host.
+
+    Returns "" when empty (use the system trust store). Raises ValueError
+    when the value is neither valid PEM nor an existing file path.
+    """
+    cert = (cert or "").strip()
+    if not cert:
+        return ""
+    if "-----BEGIN" in cert:
+        fd, path = tempfile.mkstemp(prefix="ve_proxy_ca_", suffix=".pem", text=True)
+        with os.fdopen(fd, "w") as f:
+            f.write(cert)
+        return path
+    if os.path.isfile(cert):
+        return cert
+    raise ValueError(f"proxy_ca_cert is neither a PEM certificate nor an existing file: {cert[:60]}")
+
+
 def _run_ytdlp(
-    args: list[str], proxy_url: str = "", proxy_verify: bool = True
+    args: list[str], proxy_url: str = "", proxy_verify: bool = True, ca_bundle: str = ""
 ) -> tuple[dict | None, _YtDlpError | None]:
     """Run yt-dlp and return (data, error).
     Returns (dict, None) on success, (None, error) on failure.
@@ -137,7 +163,9 @@ def _run_ytdlp(
 
     `proxy_url` (http/https/socks5, credentials embeddable) is handed to
     yt-dlp when set; empty means direct connection. `proxy_verify=False`
-    disables certificate checks (self-signed / MITM proxy certificates).
+    disables certificate checks (self-signed / MITM proxy certificates);
+    `ca_bundle` (path) verifies against that CA bundle instead of the
+    system trust store.
     """
     url = args[0] if args else ""
     ydl_opts = {"quiet": True, "no_warnings": True}
@@ -145,6 +173,8 @@ def _run_ytdlp(
         ydl_opts["proxy"] = proxy_url
     if not proxy_verify:
         ydl_opts["nocheckcertificate"] = True
+    elif ca_bundle:
+        ydl_opts["cafile"] = ca_bundle
     try:
         with YoutubeDL(ydl_opts) as ydl:
             data = ydl.extract_info(url, download=False)
@@ -157,7 +187,7 @@ def _run_ytdlp(
 
 
 def _verify_stream(
-    url: str, proxy_url: str = "", proxy_verify: bool = True
+    url: str, proxy_url: str = "", proxy_verify: bool = True, ca_bundle: str = ""
 ) -> int | None:
     """HEAD the stream URL and return the HTTP status code, or None.
 
@@ -166,7 +196,8 @@ def _verify_stream(
     embed proceeds anyway, because a failed check is not a confirmed 4xx.
 
     `proxy_url` is used when set (empty = direct). `proxy_verify=False`
-    trusts the proxy's certificate (self-signed / MITM).
+    disables certificate checks; `ca_bundle` (path) verifies against that
+    CA bundle instead of the system trust store.
     """
     if not url:
         return None
@@ -175,7 +206,7 @@ def _verify_stream(
             timeout=_STREAM_CHECK_TIMEOUT,
             follow_redirects=True,
             proxy=proxy_url or None,
-            verify=proxy_verify,
+            verify=ca_bundle or proxy_verify,
         ) as client:
             return client.head(url).status_code
     except Exception as e:
@@ -357,15 +388,17 @@ fit();
 #  Main embedding logic
 # ──────────────────────────────────────────────
 
-def _process_url(url: str, proxy_url: str = "", proxy_verify: bool = True) -> dict:
+def _process_url(
+    url: str, proxy_url: str = "", proxy_verify: bool = True, proxy_ca_cert: str = ""
+) -> dict:
     """
     Process a video URL and return:
       - embed_html: ready-to-use `.player` HTML fragment
       - metadata: dict with video info
       - error: message if failed
 
-    `proxy_url` / `proxy_verify` are forwarded to yt-dlp extraction and
-    the stream HEAD checks (see _run_ytdlp / _verify_stream).
+    `proxy_url` / `proxy_verify` / `proxy_ca_cert` are forwarded to yt-dlp
+    extraction and the stream HEAD checks (see _run_ytdlp / _verify_stream).
     """
     # YouTube fast-path: yt-dlp's extract_info is unreliable for YouTube
     # (bot checks / rate limiting), but the video ID in the URL is enough to
@@ -385,7 +418,17 @@ def _process_url(url: str, proxy_url: str = "", proxy_verify: bool = True) -> di
             },
         }
 
-    data, err = _run_ytdlp([url], proxy_url, proxy_verify)
+    # Resolve the proxy CA once per URL. When proxy_verify is False the cert
+    # is ignored (verification fully disabled); when set and verification is
+    # on, it is used instead of the system trust store.
+    ca_bundle = ""
+    if proxy_verify and proxy_ca_cert:
+        try:
+            ca_bundle = _resolve_ca_bundle(proxy_ca_cert)
+        except ValueError as e:
+            return {"error": str(e)}
+
+    data, err = _run_ytdlp([url], proxy_url, proxy_verify, ca_bundle)
     if data is None:
         status = getattr(err, "http_status", None)
         fallback = getattr(err, "message", err) or "Could not extract info from URL"
@@ -427,7 +470,7 @@ def _process_url(url: str, proxy_url: str = "", proxy_verify: bool = True) -> di
         # video will not play — fail with a specific message instead of
         # shipping a dead embed.
         if embed_html and stream_url:
-            stream_status = _verify_stream(stream_url, proxy_url, proxy_verify)
+            stream_status = _verify_stream(stream_url, proxy_url, proxy_verify, ca_bundle)
             if stream_status in _HTTP_STATUS_MESSAGES:
                 return {"error": _http_error_message(stream_status, "video stream unavailable")}
 
@@ -455,7 +498,16 @@ class Tools:
         proxy_verify: bool = Field(
             default=True,
             description="Verify the proxy's TLS certificate. Set to False to "
-            "trust a proxy with a self-signed / MITM certificate.",
+            "disable verification entirely (self-signed / MITM proxy "
+            "certificates).",
+        )
+        proxy_ca_cert: str = Field(
+            default="",
+            description="Proxy CA certificate to trust, instead of disabling "
+            "verification. Paste the ASCII-armored PEM (one or more "
+            "-----BEGIN CERTIFICATE----- blocks) or a path to an existing "
+            "CA bundle file on the host. Ignored when proxy_verify is False. "
+            "Empty = system trust store.",
         )
 
     class UserValves(BaseModel):
@@ -467,12 +519,16 @@ class Tools:
                 {"type": "status", "data": {"description": description, "done": done}}
             )
 
-    def _proxy_settings(self) -> tuple[str, bool]:
+    def _proxy_settings(self) -> tuple[str, bool, str]:
         """Read proxy valves with defaults, safe when Open WebUI has not injected `valves`."""
         valves = getattr(self, "valves", None)
         if valves is None:
-            return "", True
-        return getattr(valves, "proxy_url", ""), getattr(valves, "proxy_verify", True)
+            return "", True, ""
+        return (
+            getattr(valves, "proxy_url", ""),
+            getattr(valves, "proxy_verify", True),
+            getattr(valves, "proxy_ca_cert", ""),
+        )
 
     async def embed_videos(
         self,
@@ -501,7 +557,7 @@ class Tools:
         loop = asyncio.get_event_loop()
         results = []
 
-        proxy_url, proxy_verify = self._proxy_settings()
+        proxy_url, proxy_verify, proxy_ca_cert = self._proxy_settings()
 
         for i, url in enumerate(urls, 1):
             await self._emit_status(
@@ -509,7 +565,7 @@ class Tools:
                 f"[{i}/{len(urls)}] Extracting: {url[:80]}..."
             )
             result = await loop.run_in_executor(
-                None, _process_url, url, proxy_url, proxy_verify
+                None, _process_url, url, proxy_url, proxy_verify, proxy_ca_cert
             )
             results.append(result)
 
