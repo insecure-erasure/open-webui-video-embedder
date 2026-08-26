@@ -367,6 +367,42 @@ class TestEmbedVideosResponses:
         assert "HTTP Error 410" in result
 
 
+# ─── Tests: proxy support ──────────────────────────────────────────────
+
+class TestProxySupport:
+    def test_proxy_forwarded_to_ytdlp(self, direct_mp4_data):
+        with patch("video_embedder._run_ytdlp", return_value=(direct_mp4_data, None)) as m:
+            _process_url(
+                "https://vimeo.com/1084537",
+                proxy_url="http://user:pass@proxy:8080",
+                proxy_verify=False,
+            )
+        m.assert_called_once_with(
+            ["https://vimeo.com/1084537"],
+            "http://user:pass@proxy:8080",
+            False,
+        )
+
+    def test_proxy_forwarded_to_stream_check(self, direct_mp4_data):
+        with patch("video_embedder._run_ytdlp", return_value=(direct_mp4_data, None)) as m, \
+             patch("video_embedder._verify_stream", return_value=200) as v:
+            _process_url("https://vimeo.com/1084537", proxy_url="socks5://proxy:1080")
+        v.assert_called_once_with(
+            "https://player.vimeo.com/progressive_redirect/1084537/1080p.mp4",
+            "socks5://proxy:1080",
+            True,
+        )
+
+    def test_iframe_path_does_not_stream_check_with_proxy(self, iframe_data):
+        with patch("video_embedder._verify_stream",
+                   side_effect=AssertionError("must not be called")) as m:
+            _process_url(
+                "https://redgifs.com/watch/reflectingwellinformedgordonsetter",
+                proxy_url="http://proxy:8080",
+            )
+        m.assert_not_called()
+
+
 # ─── Tests: yt-dlp error ────────────────────────────────────────────────
 
 class TestErrorPath:

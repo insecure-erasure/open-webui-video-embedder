@@ -1,6 +1,7 @@
 """Tests for utility functions — pure, no network."""
 
 import pytest
+from unittest.mock import patch
 
 from video_embedder import (
     _classify_http_error,
@@ -9,6 +10,8 @@ from video_embedder import (
     _get_best_direct_mp4,
     _get_youtube_id,
     _http_error_message,
+    _run_ytdlp,
+    _verify_stream,
 )
 
 
@@ -117,6 +120,52 @@ class TestFormatDuration:
         assert _format_duration(3600) == "1:00:00"
         assert _format_duration(3661) == "1:01:01"
         assert _format_duration(7384) == "2:03:04"
+
+
+# ── Proxy wiring (yt-dlp / httpx) ────────────────────────────────────────
+
+class TestRunYtdlpProxy:
+    def test_proxy_url_and_nocheckcertificate(self):
+        with patch("video_embedder.YoutubeDL") as mock_ydl:
+            mock_ydl.return_value.__enter__.return_value.extract_info.return_value = {"id": "x"}
+            _run_ytdlp(["https://example.com/v"], proxy_url="http://proxy:8080", proxy_verify=False)
+        opts = mock_ydl.call_args.args[0]
+        assert opts["proxy"] == "http://proxy:8080"
+        assert opts["nocheckcertificate"] is True
+
+    def test_proxy_url_keeps_certificate_check(self):
+        with patch("video_embedder.YoutubeDL") as mock_ydl:
+            mock_ydl.return_value.__enter__.return_value.extract_info.return_value = {"id": "x"}
+            _run_ytdlp(["https://example.com/v"], proxy_url="socks5://proxy:1080")
+        opts = mock_ydl.call_args.args[0]
+        assert opts["proxy"] == "socks5://proxy:1080"
+        assert "nocheckcertificate" not in opts
+
+    def test_no_proxy_adds_no_options(self):
+        with patch("video_embedder.YoutubeDL") as mock_ydl:
+            mock_ydl.return_value.__enter__.return_value.extract_info.return_value = {"id": "x"}
+            _run_ytdlp(["https://example.com/v"])
+        opts = mock_ydl.call_args.args[0]
+        assert "proxy" not in opts
+        assert "nocheckcertificate" not in opts
+
+
+class TestVerifyStreamProxy:
+    def test_proxy_and_verify_forwarded_to_httpx(self):
+        with patch("video_embedder.httpx.Client") as mock_client:
+            mock_client.return_value.__enter__.return_value.head.return_value.status_code = 200
+            _verify_stream("https://cdn.example.com/v.mp4", proxy_url="http://proxy:8080", proxy_verify=False)
+        _, kwargs = mock_client.call_args
+        assert kwargs["proxy"] == "http://proxy:8080"
+        assert kwargs["verify"] is False
+
+    def test_direct_connection_defaults(self):
+        with patch("video_embedder.httpx.Client") as mock_client:
+            mock_client.return_value.__enter__.return_value.head.return_value.status_code = 200
+            _verify_stream("https://cdn.example.com/v.mp4")
+        _, kwargs = mock_client.call_args
+        assert kwargs["proxy"] is None
+        assert kwargs["verify"] is True
 
 
 # ── Format selection ──────────────────────────────────────────────────────

@@ -4,7 +4,7 @@ author: Insecure Erasure
 description: Uses yt-dlp to extract video metadata from supported sites and returns a Rich UI embed (HTMLResponse) that Open WebUI renders inline.
 required_open_webui_version: 0.5.0
 requirements: yt-dlp, httpx
-version: 0.4.0
+version: 0.5.0
 licence: MIT
 """
 
@@ -15,7 +15,7 @@ import math
 import re
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from yt_dlp import YoutubeDL
 from yt_dlp.networking.exceptions import HTTPError
 
@@ -125,17 +125,28 @@ def _get_youtube_id(url: str) -> str | None:
 #  Utilities
 # ──────────────────────────────────────────────
 
-def _run_ytdlp(args: list[str]) -> tuple[dict | None, _YtDlpError | None]:
+def _run_ytdlp(
+    args: list[str], proxy_url: str = "", proxy_verify: bool = True
+) -> tuple[dict | None, _YtDlpError | None]:
     """Run yt-dlp and return (data, error).
     Returns (dict, None) on success, (None, error) on failure.
 
     The error carries the HTTP status (401/403/404/410/...) when the
     provider rejected the request, extracted from the yt-dlp HTTPError
     nested inside the DownloadError it wraps.
+
+    `proxy_url` (http/https/socks5, credentials embeddable) is handed to
+    yt-dlp when set; empty means direct connection. `proxy_verify=False`
+    disables certificate checks (self-signed / MITM proxy certificates).
     """
     url = args[0] if args else ""
+    ydl_opts = {"quiet": True, "no_warnings": True}
+    if proxy_url:
+        ydl_opts["proxy"] = proxy_url
+    if not proxy_verify:
+        ydl_opts["nocheckcertificate"] = True
     try:
-        with YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+        with YoutubeDL(ydl_opts) as ydl:
             data = ydl.extract_info(url, download=False)
             return data, None
     except Exception as e:
@@ -145,17 +156,27 @@ def _run_ytdlp(args: list[str]) -> tuple[dict | None, _YtDlpError | None]:
         return None, _YtDlpError(msg, http_status=status)
 
 
-def _verify_stream(url: str) -> int | None:
+def _verify_stream(
+    url: str, proxy_url: str = "", proxy_verify: bool = True
+) -> int | None:
     """HEAD the stream URL and return the HTTP status code, or None.
 
     Uses httpx (standard HTTP client) instead of hand-rolling requests.
     Returns None when the check itself fails (DNS, timeout, network) — the
     embed proceeds anyway, because a failed check is not a confirmed 4xx.
+
+    `proxy_url` is used when set (empty = direct). `proxy_verify=False`
+    trusts the proxy's certificate (self-signed / MITM).
     """
     if not url:
         return None
     try:
-        with httpx.Client(timeout=_STREAM_CHECK_TIMEOUT, follow_redirects=True) as client:
+        with httpx.Client(
+            timeout=_STREAM_CHECK_TIMEOUT,
+            follow_redirects=True,
+            proxy=proxy_url or None,
+            verify=proxy_verify,
+        ) as client:
             return client.head(url).status_code
     except Exception as e:
         logger.debug(f"stream check failed for {url}: {e}")
@@ -336,12 +357,15 @@ fit();
 #  Main embedding logic
 # ──────────────────────────────────────────────
 
-def _process_url(url: str) -> dict:
+def _process_url(url: str, proxy_url: str = "", proxy_verify: bool = True) -> dict:
     """
     Process a video URL and return:
       - embed_html: ready-to-use `.player` HTML fragment
       - metadata: dict with video info
       - error: message if failed
+
+    `proxy_url` / `proxy_verify` are forwarded to yt-dlp extraction and
+    the stream HEAD checks (see _run_ytdlp / _verify_stream).
     """
     # YouTube fast-path: yt-dlp's extract_info is unreliable for YouTube
     # (bot checks / rate limiting), but the video ID in the URL is enough to
@@ -361,7 +385,7 @@ def _process_url(url: str) -> dict:
             },
         }
 
-    data, err = _run_ytdlp([url])
+    data, err = _run_ytdlp([url], proxy_url, proxy_verify)
     if data is None:
         status = getattr(err, "http_status", None)
         fallback = getattr(err, "message", err) or "Could not extract info from URL"
@@ -403,7 +427,7 @@ def _process_url(url: str) -> dict:
         # video will not play — fail with a specific message instead of
         # shipping a dead embed.
         if embed_html and stream_url:
-            stream_status = _verify_stream(stream_url)
+            stream_status = _verify_stream(stream_url, proxy_url, proxy_verify)
             if stream_status in _HTTP_STATUS_MESSAGES:
                 return {"error": _http_error_message(stream_status, "video stream unavailable")}
 
@@ -422,7 +446,17 @@ def _process_url(url: str) -> dict:
 
 class Tools:
     class Valves(BaseModel):
-        pass
+        proxy_url: str = Field(
+            default="",
+            description="Proxy for yt-dlp extraction and stream HEAD checks. "
+            "Schemes: http://, https://, socks5:// (credentials embeddable: "
+            "http://user:pass@host:port). Empty = direct connection.",
+        )
+        proxy_verify: bool = Field(
+            default=True,
+            description="Verify the proxy's TLS certificate. Set to False to "
+            "trust a proxy with a self-signed / MITM certificate.",
+        )
 
     class UserValves(BaseModel):
         pass
@@ -432,6 +466,13 @@ class Tools:
             await __event_emitter__(
                 {"type": "status", "data": {"description": description, "done": done}}
             )
+
+    def _proxy_settings(self) -> tuple[str, bool]:
+        """Read proxy valves with defaults, safe when Open WebUI has not injected `valves`."""
+        valves = getattr(self, "valves", None)
+        if valves is None:
+            return "", True
+        return getattr(valves, "proxy_url", ""), getattr(valves, "proxy_verify", True)
 
     async def embed_videos(
         self,
@@ -460,12 +501,16 @@ class Tools:
         loop = asyncio.get_event_loop()
         results = []
 
+        proxy_url, proxy_verify = self._proxy_settings()
+
         for i, url in enumerate(urls, 1):
             await self._emit_status(
                 __event_emitter__,
                 f"[{i}/{len(urls)}] Extracting: {url[:80]}..."
             )
-            result = await loop.run_in_executor(None, _process_url, url)
+            result = await loop.run_in_executor(
+                None, _process_url, url, proxy_url, proxy_verify
+            )
             results.append(result)
 
         embeds = []

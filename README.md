@@ -141,7 +141,14 @@ production.
 
 ### Configuration
 
-The tool currently exposes **no configurable valves** (the `Valves` class is empty) and has no external configuration. All behavior is built in.
+The tool exposes two configurable valves in Open WebUI:
+
+| Valve | Type | Default | Description |
+|---|---|---|---|
+| `proxy_url` | `str` | `""` | Proxy for yt-dlp extraction and stream HEAD checks. Schemes: `http://`, `https://`, `socks5://`. Credentials embeddable: `http://user:pass@host:port`. Empty = direct connection. |
+| `proxy_verify` | `bool` | `true` | Verify the proxy's TLS certificate. Set to `false` to trust a proxy with a self-signed / MITM certificate. |
+
+The proxy is used for **both** yt-dlp extraction (non-YouTube sites) and the httpx HEAD checks against direct MP4/HLS stream URLs. YouTube fast-path embeds make no network calls and are unaffected.
 
 ## License
 
