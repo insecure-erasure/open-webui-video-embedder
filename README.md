@@ -139,6 +139,25 @@ When multiple videos are requested, all players are stacked in a single document
 
 Open WebUI's middleware detects the `HTMLResponse` (with `Content-Disposition: inline`), emits the `embeds` event via Socket.IO, and the frontend renders it as a **sandboxed iframe**. The HTML never enters the LLM's context — rendering is deterministic, unlike the previous approach that asked the model to reproduce an HTML code block.
 
+## VK and ukdevilz: same symptom, opposite fixes
+
+Both were reported as "impossible to embed". They fail for unrelated reasons, and the fixes point in **opposite directions** — which is exactly why a single `referrerpolicy` change could never have rescued them:
+
+| | VK | ukdevilz |
+|---|---|---|
+| What yt-dlp/server sees | resolves fine, progressive `url720` etc. | resolves nothing useful (`[generic] … 404`) |
+| Real blocker | progressive URLs carry `srcIp=<extractor ip>`: valid only from the machine that minted them, so the viewer's browser gets `403` | watch page ships a jwplayer config with its own CDN stream (`cdn.pvvstream.pro/videos/<oid>/<vid>/vid_<res>p.mp4?secure=…`) |
+| Referer | not the issue | **required to be absent**: `206` with no `Referer`, `403` with a foreign one |
+| Route taken | `vk.com/video_ext.php?oid=&id=` — the *browser* fetches it, so the request carries the viewer's IP. No `hash` needed for public videos, no yt-dlp | extract the `file` URL server-side, embed as `<video>` in the HTML document |
+| Lifetime | signed per request, minted by the browser | token expires (~2h); the report says when, re-run the tool to renew |
+
+Consequences encoded in the code:
+
+- `_resolve_vk_iframe` handles `vk.com/video-<oid>_<vid>` and `video_ext.php?oid=&id=`. VK never goes through yt-dlp for playback. The probe only ever sees VK's JS shell, so it reports `player_detected: null` — **playback must be confirmed in the browser**, this one cannot be proven server-side.
+- `_resolve_ukdevilz_stream` fetches the watch page once and picks the highest `vid_<res>p.mp4` **belonging to that video** (the page also lists other videos' files). It sets `render_required: html-document`, and `embed_mode=url` honours it: a bare-URL render would send Open WebUI's Referer and get `403`.
+
+What this does *not* claim: that VK plays in every sandbox configuration. The embed page is fetched by the browser, so sandbox flags still apply — that is the part no server-side check can settle.
+
 ## Requirements
 
 - **Python 3.10+**

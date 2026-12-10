@@ -253,3 +253,88 @@ class TestResolvedIframePath:
             result = _process_url("https://vimeo.com/1084537")
         assert "error" in result
         m.assert_called_once()
+
+
+# ─── VK: iframe only (progressive URLs are IP-bound) ──────────────────────
+
+class TestVk:
+    """yt-dlp's VK URLs carry `srcIp=`, so only the embed page can work."""
+
+    @pytest.mark.parametrize("url,expected", [
+        ("https://vk.com/video-178157222_456239081",
+         "https://vk.com/video_ext.php?oid=-178157222&id=456239081"),
+        ("https://m.vk.com/video-178157222_456239081",
+         "https://vk.com/video_ext.php?oid=-178157222&id=456239081"),
+        ("https://vk.com/video_ext.php?oid=-200318378&id=456239388",
+         "https://vk.com/video_ext.php?oid=-200318378&id=456239388"),
+        ("https://vk.com/video_ext.php?oid=-1&id=2&hash=abc",
+         "https://vk.com/video_ext.php?oid=-1&id=2"),
+    ])
+    def test_resolves_to_the_embed_page(self, url, expected):
+        from video_embedder import _resolve_vk_iframe
+        assert _resolve_vk_iframe(url) == expected
+
+    def test_does_not_use_ytdlp(self):
+        # A <video> with yt-dlp's IP-bound URL 403s in the viewer's browser.
+        with patch("video_embedder._run_ytdlp",
+                   side_effect=AssertionError("VK must not go through yt-dlp")), \
+             patch("video_embedder._probe_embed",
+                   return_value={"http_status": 200, "final_url": "", "player_detected": None,
+                                 "warnings": ["no player marker in the static HTML"]}):
+            result = _process_url("https://vk.com/video-178157222_456239081")
+        assert "error" not in result
+        assert result["embed_url"] == "https://vk.com/video_ext.php?oid=-178157222&id=456239081"
+        assert result["strategy"] == "iframe-resolved"
+
+    def test_non_vk_lookalike_is_not_captured(self):
+        from video_embedder import _resolve_vk_iframe
+        assert _resolve_vk_iframe("https://notvk.com/video-1_2") is None
+        assert _resolve_vk_iframe("https://vk.com.evil.example/video-1_2") is None
+
+
+# ─── ukdevilz: its own CDN, referrer-locked the other way ─────────────────
+
+UKDEVILZ_PAGE = '''<script>
+player.setup({"playlist":[{"file": "https://cdn.pvvstream.pro/videos/-178157222/456239081/vid_720p.mp4?rs=720000\\u0026rb=5592405\\u0026secure=t0VK%3D%3D%2C1796948381"},
+                          {"file": "https://cdn.pvvstream.pro/videos/-178157222/456239081/vid_240p.mp4?rs=240000\\u0026rb=1864135\\u0026secure=x%3D%3D%2C1796948381"}]});
+"file": "https://tr.pvvstream.pro/videos/-197424995/456239151/tr_240p.mp4?secure=y%2C1796964741"
+</script>'''
+
+
+class TestUkdevilz:
+    def _process(self, monkeypatch, body=UKDEVILZ_PAGE):
+        monkeypatch.setattr(
+            "video_embedder._fetch_embed_page",
+            lambda url: (200, url, body),
+        )
+        return _process_url("https://ukdevilz.com/watch/-178157222_456239081")
+
+    def test_embeds_highest_quality_mp4(self, monkeypatch):
+        result = self._process(monkeypatch)
+        assert "error" not in result
+        html_ = result["embed_html"]
+        assert "vid_720p.mp4" in html_
+        assert "vid_240p.mp4" not in html_
+        assert "&amp;rb=" in html_, "escaped \\u0026 must become a real query separator"
+
+    def test_never_rendered_as_a_bare_url(self, monkeypatch):
+        result = self._process(monkeypatch)
+        assert result["render_required"] == "html-document"
+        assert result["embed_url"] is None
+
+    def test_reports_the_token_expiry(self, monkeypatch):
+        result = self._process(monkeypatch)
+        assert result["metadata"]["quality"] == "720p"
+        assert any("expires at 2026-12-11" in w for w in result["probe"]["warnings"])
+
+    def test_ignores_files_belonging_to_other_videos(self, monkeypatch):
+        # The page lists many other videos' files; only this one is wanted.
+        other_only = '"file": "https://tr.pvvstream.pro/videos/-197424995/456239151/tr_240p.mp4?secure=y%2C1796964741"'
+        result = self._process(monkeypatch, body=other_only)
+        assert "error" in result
+        assert "no playable stream" in result["error"]
+
+    def test_missing_stream_is_an_error_not_a_black_frame(self, monkeypatch):
+        result = self._process(monkeypatch, body="<html>layout changed</html>")
+        assert "error" in result
+        assert result["strategy"] == "video-resolved"
