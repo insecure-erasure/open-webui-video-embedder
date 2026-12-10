@@ -269,10 +269,29 @@ class TestVk:
          "https://vk.com/video_ext.php?oid=-200318378&id=456239388"),
         ("https://vk.com/video_ext.php?oid=-1&id=2&hash=abc",
          "https://vk.com/video_ext.php?oid=-1&id=2"),
+        # a second domain, and the z= links the site's own buttons produce
+        ("https://vkvideo.ru/video-178157222_456239081",
+         "https://vkvideo.ru/video_ext.php?oid=-178157222&id=456239081"),
+        ("https://vk.com/video?z=video-178157222_456239081",
+         "https://vk.com/video_ext.php?oid=-178157222&id=456239081"),
+        ("https://vk.com/videos-178157222?z=video-178157222_456239081",
+         "https://vk.com/video_ext.php?oid=-178157222&id=456239081"),
+        # clips have their own embed route
+        ("https://vk.com/clip-178157222_456239081",
+         "https://vk.com/clip_ext.php?oid=-178157222&clip=456239081"),
+        # user-owned video: positive oid, no dash to lose
+        ("https://vk.com/video1234567_456239017",
+         "https://vk.com/video_ext.php?oid=1234567&id=456239017"),
     ])
     def test_resolves_to_the_embed_page(self, url, expected):
         from video_embedder import _resolve_vk_iframe
         assert _resolve_vk_iframe(url) == expected
+
+    def test_the_sign_of_oid_is_never_eaten(self):
+        # `-` in video-<oid>_<vid> is the sign of oid, not a separator.
+        # Losing it addresses a different owner's video.
+        from video_embedder import _resolve_vk_iframe
+        assert "oid=-178157222" in _resolve_vk_iframe("https://vk.com/video-178157222_456239081")
 
     def test_does_not_use_ytdlp(self):
         # A <video> with yt-dlp's IP-bound URL 403s in the viewer's browser.
@@ -290,6 +309,21 @@ class TestVk:
         from video_embedder import _resolve_vk_iframe
         assert _resolve_vk_iframe("https://notvk.com/video-1_2") is None
         assert _resolve_vk_iframe("https://vk.com.evil.example/video-1_2") is None
+
+    @pytest.mark.parametrize("url", [
+        "https://vk.com/durov",
+        "https://vkvideo.ru/",
+        "https://vk.com/video_ext.php?oid=-1",
+    ])
+    def test_vk_without_ids_errors_instead_of_using_ytdlp(self, url):
+        # The one outcome that must never happen again: yt-dlp's VK mp4 with
+        # `srcIp=` shipped as a <video>, which 403s in the viewer's browser.
+        with patch("video_embedder._run_ytdlp",
+                   side_effect=AssertionError("VK must never reach yt-dlp")):
+            result = _process_url(url)
+        assert "error" in result
+        assert result["strategy"] == "unembeddable-host"
+        assert "video ids" in result["error"]
 
 
 # ─── ukdevilz: its own CDN, referrer-locked the other way ─────────────────

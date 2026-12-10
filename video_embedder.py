@@ -4,7 +4,7 @@ author: Insecure Erasure
 description: Uses yt-dlp (and a page-URL → embed-URL resolver) to extract video metadata from supported sites and returns a Rich UI embed that Open WebUI renders inline.
 required_open_webui_version: 0.5.0
 requirements: yt-dlp, httpx
-version: 0.5.7
+version: 0.5.8
 licence: MIT
 """
 
@@ -215,7 +215,55 @@ def _resolve_embed_url(url: str) -> str | None:
 #        sends no Referer) and must never be rendered as a bare URL.
 #        The token expires (~2h), so the URL is minted at request time.
 
-_VK_EMBED = "https://vk.com/video_ext.php?oid={oid}&id={vid}"
+# VK serves video from two domains (vk.com and vkvideo.ru) and has a separate
+# embed route for clips. A URL from any of them that we fail to parse must NOT
+# fall through to yt-dlp: its progressive URLs are bound to the extracting IP
+# (`srcIp=`), so the viewer's browser gets 403. Better an explicit error than a
+# confident black frame.
+_VK_HOSTS = ("vk.com", "vkvideo.ru")
+
+# The `-` in `video-<oid>_<vid>` is the sign of oid (negative for communities),
+# not a separator: `video-178157222_456239081` means oid=-178157222. Swallowing
+# that sign silently addresses a different owner's video, so the pattern keeps
+# the sign inside the oid group.
+_VK_PATH_IDS_RE = re.compile(r"/(?P<kind>video|clip)(?P<oid>-?\d+)_(?P<vid>\d+)")
+_VK_Z_PARAM_RE = re.compile(r"(?:^|&)z=(?P<kind>video|clip)(?P<oid>-?\d+)_(?P<vid>\d+)")
+
+
+def _is_vk(url: str) -> bool:
+    """True for any URL on a VK video host (the direct-MP4 route is unusable)."""
+    return bool(_host_matches(_host(url), _VK_HOSTS))
+
+
+def _vk_ids(url: str) -> tuple[str, str, str] | None:
+    """(kind, oid, vid) from a VK URL, where kind is 'video' or 'clip'."""
+    parts = urlsplit(url)
+    query = parse_qs(parts.query)
+    # Explicit embed links: video_ext.php?oid=&id= / clip_ext.php?oid=&clip=
+    if query.get("oid") and query.get("clip"):
+        return "clip", query["oid"][0], query["clip"][0]
+    if query.get("oid") and query.get("id"):
+        return "video", query["oid"][0], query["id"][0]
+    # z=video<oid>_<vid> links, as produced by the "copy link" buttons
+    for pattern, haystack in ((_VK_Z_PARAM_RE, parts.query), (_VK_PATH_IDS_RE, parts.path)):
+        match = pattern.search(haystack)
+        if match:
+            return match.group("kind"), match.group("oid"), match.group("vid")
+    return None
+
+
+def _resolve_vk_iframe(url: str) -> str | None:
+    """VK page URL -> the official embed page (no yt-dlp, no hash yet)."""
+    if not _is_vk(url):
+        return None
+    ids = _vk_ids(url)
+    if not ids:
+        return None
+    kind, oid, vid = ids
+    base = "https://vkvideo.ru" if _host(url).endswith("vkvideo.ru") else "https://vk.com"
+    if kind == "clip":
+        return f"{base}/clip_ext.php?oid={oid}&clip={vid}"
+    return f"{base}/video_ext.php?oid={oid}&id={vid}"
 
 _VK_HASH_METHOD = "video.getHashes"
 
@@ -223,20 +271,6 @@ _UKDEVILZ_STREAM_RE = re.compile(
     r"https://[\w.-]*pvvstream\.pro/videos/(?P<oid>-?\d+)/(?P<vid>\d+)/v(?:id|tr)_(?P<res>\d+)p\.mp4[^\"]*"
 )
 _UKDEVILZ_WATCH_RE = re.compile(r"/watch/(?P<oid>-?\d+)_(?P<vid>\d+)")
-
-
-def _resolve_vk_iframe(url: str) -> str | None:
-    """VK page URL -> the official embed page (no yt-dlp, no hash)."""
-    parts = urlsplit(url)
-    if not _host_matches(_host(url), ("vk.com",)):
-        return None
-    query = parse_qs(parts.query)
-    if query.get("oid") and query.get("id"):
-        return _VK_EMBED.format(oid=query["oid"][0], vid=query["id"][0])
-    match = re.search(r"/video(?P<oid>-?\d+)_(?P<vid>\d+)", parts.path)
-    if match:
-        return _VK_EMBED.format(oid=match.group("oid"), vid=match.group("vid"))
-    return None
 
 
 def _vk_video_hash(body: str) -> str | None:
@@ -432,7 +466,7 @@ def _probe_embed(embed_url: str) -> dict:
     # VK ships a bootstrap instead of a player: the page always answers 200 and
     # its config API replies the same for a missing video, so "no marker" here
     # is the ceiling, not a verdict. Grab the access hash while we have the page.
-    if _host_matches(_host(embed_url), ("vk.com",)):
+    if _is_vk(embed_url):
         probe["video_hash"] = _vk_video_hash(body)
         if probe["player_detected"] is None:
             probe["warnings"].append(
@@ -790,11 +824,20 @@ def _process_url(url: str, probe: bool = True) -> dict:
             },
         }
 
-    # Hosts known not to work through the direct <video> route: resolve them
-    # their own way instead of handing them to yt-dlp (see the VK / ukdevilz
-    # notes above — one is IP-bound, the other needs no Referer at all).
-    vk_embed = _resolve_vk_iframe(url)
-    if vk_embed:
+    # VK (vk.com and vkvideo.ru): never yt-dlp, always its own embed page.
+    # yt-dlp's VK URLs carry the extracting IP (`srcIp=`), so a <video> built
+    # from them 403s in the viewer's browser — the exact black frame this
+    # branch exists to stop shipping.
+    if _is_vk(url):
+        vk_embed = _resolve_vk_iframe(url)
+        if not vk_embed:
+            return {
+                "error": (
+                    "VK link without video ids: send the video/clip page URL "
+                    "(vk.com/video-<oid>_<vid>, vkvideo.ru/video-<oid>_<vid> or a clip link)"
+                ),
+                "strategy": "unembeddable-host",
+            }
         return _process_resolved_embed(url, vk_embed, probe)
 
     if _host_matches(_host(url), ("ukdevilz.com",)):
@@ -928,7 +971,7 @@ def _process_resolved_embed(url: str, embed_url: str, probe: bool) -> dict:
         # VK: the embed's own bootstrap carries the per-video access hash; the
         # classic embed URL takes it as `&hash=`. Best effort, not a guarantee.
         video_hash = probe_info.get("video_hash")
-        if video_hash and _host_matches(_host(embed_url), ("vk.com",)):
+        if video_hash and _is_vk(embed_url):
             embed_url = f"{embed_url}&hash={video_hash}"
 
     return {
