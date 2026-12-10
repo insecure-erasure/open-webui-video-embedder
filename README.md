@@ -131,10 +131,11 @@ Each iframe ships a `.hint` label underneath it (`loading embed…`). If the fra
 | Hint after 8s | Meaning |
 |---|---|
 | `host reachable, frame refused (check frame-src)` | the network can reach the host, the browser refuses to frame it |
-| `host unreachable from the browser (adblock / DNS / CSP)` | the document cannot reach the host at all |
+| `images load, request blocked (connect-src or an extension)` | the host is reachable for images but requests are blocked |
+| `the browser cannot reach the host (adblock / DNS / network)` | nothing gets there: adblocker, DNS filter or the network itself |
 | `embed did not load (blocked or deferred)` | no `fetch` available to ask |
 
-The probe is a `no-cors` fetch of the frame `src`: `connect-src` gates the fetch, `frame-src` gates the frame, so the two answers separate "refused" from "unreachable" without DevTools. A frame that loads but paints black covers the label, so those two cases are distinguishable by eye instead of by guesswork.
+The probe is a `no-cors` fetch of the frame `src`, then — when that fails — a 1px image from the same origin. `connect-src` gates the fetch, `frame-src` gates the frame and `img-src` gates the image, so the three answers name the layer without DevTools. A frame that loads but paints black covers the label, so those two cases are distinguishable by eye instead of by guesswork.
 
 The load mark is set by the iframe's own `onload` (`data-loaded` on the wrapper) and the hint is hidden by CSS: a listener registered by the document script can be attached **after** a fast frame has already loaded, which would report a false "did not load" on exactly the frames that worked.
 

@@ -92,7 +92,7 @@ function makeVideo({ videoWidth = 0, videoHeight = 0 } = {}) {
   };
 }
 
-function makeContext({ players = [], clientWidth = 800, availHeight = 800, screenHeight = 800, scrollHeight = 400, stackHeight = null, fetchImpl = null } = {}) {
+function makeContext({ players = [], clientWidth = 800, availHeight = 800, screenHeight = 800, scrollHeight = 400, stackHeight = null, fetchImpl = null, imgImpl = 'error' } = {}) {
   const messages = [];
   const timers = [];
   const windowListeners = {};
@@ -117,6 +117,19 @@ function makeContext({ players = [], clientWidth = 800, availHeight = 800, scree
       if (sel === 'video') return videos;
       return [];
     },
+    createElement(tag) {
+      // <img> probe: assigning src fires the matching handler, like a real one
+      const el = { style: {}, tagName: tag };
+      Object.defineProperty(el, 'src', {
+        set(value) {
+          el._src = value;
+          const cb = el['on' + imgImpl];
+          if (typeof cb === 'function') cb();
+        },
+        get() { return el._src; },
+      });
+      return el;
+    },
   };
 
   const context = {
@@ -125,6 +138,8 @@ function makeContext({ players = [], clientWidth = 800, availHeight = 800, scree
       addEventListener(type, fn) { (windowListeners[type] = windowListeners[type] || []).push(fn); },
     },
     screen: { availHeight, height: screenHeight },
+    URL,
+    location: { href: 'https://owui.example/chat' },
     parent: {
       postMessage(msg, target) { messages.push({ msg, target }); },
     },
@@ -348,9 +363,18 @@ test('hint reports failure and probes the network when no load mark arrives', ()
   eq(ctx.__fetchCalls[0].url, player._iframe.src, 'probes the frame src');
   eq(
     player._hint.textContent,
-    'embed did not load: host unreachable from the browser (adblock / DNS / CSP)',
+    'embed did not load: the browser cannot reach the host (adblock / DNS / network)',
     'unreachable network is named as such'
   );
+});
+
+test('fetch blocked but images allowed -> points at connect-src/extensions', () => {
+  const player = makePlayer({ tag: 'iframe', ar: '16/9', frame: true });
+  const ctx = makeContext({ players: [player], imgImpl: 'load' });
+  ctx.__timers.length = 0;
+  runPlayerScript(html, ctx);
+  ctx.__timers[0].fn();
+  eq(player._hint.textContent, 'embed did not load: images load, request blocked (connect-src or an extension)', 'names the layer');
 });
 
 test('reachable host + unloaded frame points at frame-src', () => {

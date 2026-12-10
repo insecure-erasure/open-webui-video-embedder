@@ -4,7 +4,7 @@ author: Insecure Erasure
 description: Uses yt-dlp (and a page-URL → embed-URL resolver) to extract video metadata from supported sites and returns a Rich UI embed that Open WebUI renders inline.
 required_open_webui_version: 0.5.0
 requirements: yt-dlp, httpx
-version: 0.5.5
+version: 0.5.6
 licence: MIT
 """
 
@@ -699,10 +699,27 @@ for(const p of players){{
       fetch(f.getAttribute('src'),{{mode:'no-cors'}}).then(function(){{
         say('embed did not load: host reachable, frame refused (check frame-src)');
       }}).catch(function(){{
-        say('embed did not load: host unreachable from the browser (adblock / DNS / CSP)');
+        // The fetch can fail because the network cannot reach the host, or
+        // because connect-src forbids it while other loads are allowed.
+        // An image goes through img-src instead, so it separates the two.
+        probeByImage(f.getAttribute('src'),say);
       }});
     }}catch(e){{say('embed did not load (blocked or deferred)');}}
   }},8000);
+}}
+function probeByImage(src,say){{
+  let origin;
+  try{{origin=new URL(src,location.href).origin;}}catch(e){{origin=null;}}
+  if(!origin){{say('embed did not load: host unreachable from the browser');return;}}
+  let img;
+  try{{
+    img=document.createElement('img');
+    img.style.width='1px';
+    img.style.height='1px';
+  }}catch(e){{say('embed did not load: host unreachable from the browser');return;}}
+  img.onload=function(){{say('embed did not load: images load, request blocked (connect-src or an extension)');}};
+  img.onerror=function(){{say('embed did not load: the browser cannot reach the host (adblock / DNS / network)');}};
+  try{{img.src=origin+'/favicon.ico?t='+Date.now();}}catch(e){{say('embed did not load: host unreachable from the browser');}}
 }}
 window.addEventListener('load',fit);
 addEventListener('resize',fit);
