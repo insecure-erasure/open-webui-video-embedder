@@ -315,16 +315,19 @@ test('ResizeObserver refit reflects new container width', () => {
 });
 
 // --- 9. iframe hint: distinguishes "never loaded" from "black player" -----
-test('hint is cleared once the iframe fires load', () => {
+test('hint is hidden by the loaded mark set from the iframe itself', () => {
+  // The mark comes from the iframe's onload attribute, so a frame that
+  // loaded before the script ran is not reported as a failure.
   const player = makePlayer({ tag: 'iframe', ar: '16/9', frame: true });
   const ctx = makeContext({ players: [player] });
   runPlayerScript(html, ctx);
-  eq(player._hint.textContent, 'loading embed…', 'hint present before load');
-  player._iframe._fire('load');
-  eq(player._hint.textContent, '', 'hint cleared after load');
+  player.dataset.loaded = '1';
+  ctx.__timers[0].fn();
+  eq(player._hint.textContent, 'loading embed…', 'no failure text for a loaded frame');
+  eq(html.includes('.player[data-loaded] .hint{display:none}'), true, 'CSS hides the hint');
 });
 
-test('hint reports a blocked/deferred embed when load never fires', () => {
+test('hint reports a blocked/deferred embed when no load mark arrives', () => {
   const player = makePlayer({ tag: 'iframe', ar: '16/9', frame: true });
   const ctx = makeContext({ players: [player] });
   runPlayerScript(html, ctx);
@@ -334,13 +337,13 @@ test('hint reports a blocked/deferred embed when load never fires', () => {
   eq(player._hint.textContent, 'embed did not load (blocked or deferred)', 'failure is visible');
 });
 
-test('hint stays empty when the load arrived before the watchdog', () => {
+test('loaded mark survives being read as a string', () => {
   const player = makePlayer({ tag: 'iframe', ar: '16/9', frame: true });
   const ctx = makeContext({ players: [player] });
   runPlayerScript(html, ctx);
-  player._iframe._fire('load');
+  player.dataset.loaded = 1; // dataset coerces to a string in real DOM
   ctx.__timers[0].fn();
-  eq(player._hint.textContent, '', 'watchdog never overwrites a loaded frame');
+  eq(player._hint.textContent, 'loading embed…', 'truthy mark is enough');
 });
 
 test('video players get no hint and no watchdog', () => {

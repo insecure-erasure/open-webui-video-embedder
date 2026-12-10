@@ -4,7 +4,7 @@ author: Insecure Erasure
 description: Uses yt-dlp (and a page-URL → embed-URL resolver) to extract video metadata from supported sites and returns a Rich UI embed that Open WebUI renders inline.
 required_open_webui_version: 0.5.0
 requirements: yt-dlp, httpx
-version: 0.5.3
+version: 0.5.4
 licence: MIT
 """
 
@@ -582,6 +582,11 @@ def _build_iframe_html(embed_url: str, title: str = "", width: int | None = None
 
     The `.hint` underneath the frame exists so an empty box can be told apart
     from a black one: it stays visible when the iframe never loads.
+
+    The load mark is set by the iframe's own `onload`, not by a listener in the
+    document script: the frame can finish loading before that script runs, and
+    a listener attached too late never fires — which would report a false
+    "did not load" on exactly the fast responses we care about.
     """
     src = html.escape(embed_url, quote=True)
     safe_title = html.escape(title, quote=True)
@@ -589,7 +594,7 @@ def _build_iframe_html(embed_url: str, title: str = "", width: int | None = None
     return (
         f'<div class="player" data-ar="{ar}">'
         f'<iframe src="{src}" title="{safe_title}" allow="autoplay;fullscreen" '
-        f'allowfullscreen></iframe>'
+        f'allowfullscreen onload="this.parentNode.dataset.loaded=1"></iframe>'
         f'<div class="hint">loading embed…</div>'
         f"</div>"
     )
@@ -637,6 +642,7 @@ body{{display:flex;align-items:center;justify-content:center;padding:16px;backgr
 .player{{position:relative;max-width:100%;overflow:hidden;border-radius:12px;background:#111}}
 .player video,.player iframe{{position:relative;z-index:1;display:block;width:100%;height:100%;border:0;object-fit:contain;border-radius:12px;background:#000}}
 .player .hint{{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#8b8b8b;font:12px/1.4 system-ui,sans-serif;pointer-events:none}}
+.player[data-loaded] .hint{{display:none}}
 </style>
 </head>
 <body>
@@ -677,12 +683,13 @@ for(const v of document.querySelectorAll('video')){{
 // say so, instead of leaving a black rectangle the user cannot interpret.
 // A frame that loads but paints nothing is the site's problem, not ours — the
 // hint is covered by the frame either way, so it only speaks for "never loaded".
+// The loaded mark comes from the iframe's own onload, so a frame that finished
+// loading before this script ran is not reported as a failure.
 for(const p of players){{
-  const f=p.querySelector('iframe'),hint=p.querySelector('.hint');
-  if(!f||!hint)continue;
-  f.addEventListener('load',function(){{hint.textContent='';}});
+  const hint=p.querySelector('.hint');
+  if(!hint||!p.querySelector('iframe'))continue;
   if(typeof setTimeout==='function')setTimeout(function(){{
-    if(!hint.textContent)return;
+    if(p.dataset&&p.dataset.loaded)return;
     hint.textContent='embed did not load (blocked or deferred)';
   }},8000);
 }}

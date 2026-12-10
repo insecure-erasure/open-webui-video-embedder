@@ -40,6 +40,12 @@ class TestBuildIframeHtml:
         assert '<div class="hint">' in html
         assert "loading embed" in html
 
+    def test_load_mark_is_set_by_the_iframe_itself(self):
+        # A listener in the document script can be attached after a fast frame
+        # has already loaded; the frame's own onload cannot be too late.
+        html = _build_iframe_html("https://x.com/e")
+        assert 'onload="this.parentNode.dataset.loaded=1"' in html
+
     def test_aspect_ratio_from_dimensions(self):
         html = _build_iframe_html("https://x.com/e", width=1080, height=1920)
         assert 'data-ar="9/16"' in html

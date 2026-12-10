@@ -128,6 +128,8 @@ The returned document contains one `.player` per video:
 
 Each iframe ships a `.hint` label underneath it (`loading embed…`). If the frame never fires `load` — CSP `frame-src`, a deferred lazy frame, a blocked request — the label stays and changes after 8s to `embed did not load (blocked or deferred)`. A frame that loads but paints black covers the label, so the two cases can be told apart by eye instead of guessing.
 
+The load mark is set by the iframe's own `onload` (`data-loaded` on the wrapper) and the hint is hidden by CSS: a listener registered by the document script can be attached **after** a fast frame has already loaded, which would report a false "did not load" on exactly the frames that worked.
+
 Each player is sized by a single script that:
 
 - fits the chat container width, with the height **capped at 65% of the available screen height** (`screen.availHeight` — `vh` units are useless inside the sandboxed iframe)
