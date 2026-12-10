@@ -4,7 +4,7 @@ author: Insecure Erasure
 description: Uses yt-dlp (and a page-URL → embed-URL resolver) to extract video metadata from supported sites and returns a Rich UI embed that Open WebUI renders inline.
 required_open_webui_version: 0.5.0
 requirements: yt-dlp, httpx
-version: 0.5.0
+version: 0.5.1
 licence: MIT
 """
 
