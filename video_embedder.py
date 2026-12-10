@@ -4,7 +4,7 @@ author: Insecure Erasure
 description: Uses yt-dlp (and a page-URL → embed-URL resolver) to extract video metadata from supported sites and returns a Rich UI embed that Open WebUI renders inline.
 required_open_webui_version: 0.5.0
 requirements: yt-dlp, httpx
-version: 0.5.4
+version: 0.5.5
 licence: MIT
 """
 
@@ -679,18 +679,29 @@ for(const v of document.querySelectorAll('video')){{
   v.addEventListener('loadeddata',fit);
   v.addEventListener('canplay',fit);
 }}
-// An iframe that never fires `load` was blocked (CSP frame-src) or deferred:
-// say so, instead of leaving a black rectangle the user cannot interpret.
-// A frame that loads but paints nothing is the site's problem, not ours — the
-// hint is covered by the frame either way, so it only speaks for "never loaded".
+// An iframe that never fires `load` was blocked, and "blocked" has layers:
+// the browser's `frame-src` refuses to frame the host, or the document cannot
+// reach it at all (adblocker, DNS filter, CSP `connect-src`, offline box).
+// When the frame does not load, ask the network directly: a `no-cors` fetch is
+// governed by connect-src while the frame is governed by frame-src, so the two
+// answers separate "refused" from "unreachable" without opening DevTools.
 // The loaded mark comes from the iframe's own onload, so a frame that finished
-// loading before this script ran is not reported as a failure.
+// loading before this script ran is never reported as a failure.
 for(const p of players){{
-  const hint=p.querySelector('.hint');
-  if(!hint||!p.querySelector('iframe'))continue;
-  if(typeof setTimeout==='function')setTimeout(function(){{
+  const hint=p.querySelector('.hint'),f=p.querySelector('iframe');
+  if(!hint||!f)continue;
+  if(typeof setTimeout!=='function')continue;
+  setTimeout(function(){{
     if(p.dataset&&p.dataset.loaded)return;
-    hint.textContent='embed did not load (blocked or deferred)';
+    const say=function(t){{hint.textContent=t;}};
+    if(typeof fetch!=='function'){{say('embed did not load (blocked or deferred)');return;}}
+    try{{
+      fetch(f.getAttribute('src'),{{mode:'no-cors'}}).then(function(){{
+        say('embed did not load: host reachable, frame refused (check frame-src)');
+      }}).catch(function(){{
+        say('embed did not load: host unreachable from the browser (adblock / DNS / CSP)');
+      }});
+    }}catch(e){{say('embed did not load (blocked or deferred)');}}
   }},8000);
 }}
 window.addEventListener('load',fit);

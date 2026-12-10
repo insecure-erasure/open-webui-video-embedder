@@ -126,7 +126,15 @@ The returned document contains one `.player` per video:
 | `<iframe>` | Sites with known embed URLs (eager — never `loading="lazy"`) |
 | `<video>` | Direct MP4 and HLS stream embeds (`autoplay muted loop playsinline controls`) |
 
-Each iframe ships a `.hint` label underneath it (`loading embed…`). If the frame never fires `load` — CSP `frame-src`, a deferred lazy frame, a blocked request — the label stays and changes after 8s to `embed did not load (blocked or deferred)`. A frame that loads but paints black covers the label, so the two cases can be told apart by eye instead of guessing.
+Each iframe ships a `.hint` label underneath it (`loading embed…`). If the frame never fires `load` — CSP `frame-src`, a deferred lazy frame, a blocked request — the label stays and, after 8s, says which layer failed:
+
+| Hint after 8s | Meaning |
+|---|---|
+| `host reachable, frame refused (check frame-src)` | the network can reach the host, the browser refuses to frame it |
+| `host unreachable from the browser (adblock / DNS / CSP)` | the document cannot reach the host at all |
+| `embed did not load (blocked or deferred)` | no `fetch` available to ask |
+
+The probe is a `no-cors` fetch of the frame `src`: `connect-src` gates the fetch, `frame-src` gates the frame, so the two answers separate "refused" from "unreachable" without DevTools. A frame that loads but paints black covers the label, so those two cases are distinguishable by eye instead of by guesswork.
 
 The load mark is set by the iframe's own `onload` (`data-loaded` on the wrapper) and the hint is hidden by CSS: a listener registered by the document script can be attached **after** a fast frame has already loaded, which would report a false "did not load" on exactly the frames that worked.
 

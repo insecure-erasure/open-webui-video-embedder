@@ -53,7 +53,9 @@ function makePlayer({ tag = 'iframe', ar = null, video = null, clientWidth = nul
   const hint = frame ? { textContent: 'loading embed…' } : null;
   const iframe = frame
     ? {
+        src: 'https://vk.com/video_ext.php?oid=-1&id=2',
         _listeners: listeners,
+        getAttribute(name) { return name === 'src' ? this.src : null; },
         addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
         _fire(type) { (listeners[type] || []).forEach((fn) => fn()); },
       }
@@ -90,7 +92,7 @@ function makeVideo({ videoWidth = 0, videoHeight = 0 } = {}) {
   };
 }
 
-function makeContext({ players = [], clientWidth = 800, availHeight = 800, screenHeight = 800, scrollHeight = 400, stackHeight = null } = {}) {
+function makeContext({ players = [], clientWidth = 800, availHeight = 800, screenHeight = 800, scrollHeight = 400, stackHeight = null, fetchImpl = null } = {}) {
   const messages = [];
   const timers = [];
   const windowListeners = {};
@@ -128,6 +130,13 @@ function makeContext({ players = [], clientWidth = 800, availHeight = 800, scree
     },
     addEventListener(type, fn) { (globalListeners[type] = globalListeners[type] || []).push(fn); },
     setTimeout(fn, ms) { timers.push({ fn, ms }); },
+    __fetchCalls: [],
+    // Synchronous thenables: no async plumbing needed in a sync test.
+    fetch(url, init) {
+      context.__fetchCalls.push({ url, init });
+      if (fetchImpl === 'resolve') return { then(cb) { cb(); return { catch() {} }; } };
+      return { then() { return { catch(cb) { cb(); } }; } };
+    },
     ResizeObserver: class {
       constructor(fn) { this._fn = fn; }
       observe(el) { el._observed = (el._observed || 0) + 1; }
@@ -327,14 +336,51 @@ test('hint is hidden by the loaded mark set from the iframe itself', () => {
   eq(html.includes('.player[data-loaded] .hint{display:none}'), true, 'CSS hides the hint');
 });
 
-test('hint reports a blocked/deferred embed when no load mark arrives', () => {
+test('hint reports failure and probes the network when no load mark arrives', () => {
   const player = makePlayer({ tag: 'iframe', ar: '16/9', frame: true });
   const ctx = makeContext({ players: [player] });
   runPlayerScript(html, ctx);
   eq(ctx.__timers.length, 1, 'one watchdog timer per iframe');
   eq(ctx.__timers[0].ms, 8000, 'watchdog delay');
   ctx.__timers[0].fn();
-  eq(player._hint.textContent, 'embed did not load (blocked or deferred)', 'failure is visible');
+  eq(ctx.__fetchCalls.length, 1, 'network probed once');
+  eq(ctx.__fetchCalls[0].init.mode, 'no-cors', 'no-cors: connect-src, not cors');
+  eq(ctx.__fetchCalls[0].url, player._iframe.src, 'probes the frame src');
+  eq(
+    player._hint.textContent,
+    'embed did not load: host unreachable from the browser (adblock / DNS / CSP)',
+    'unreachable network is named as such'
+  );
+});
+
+test('reachable host + unloaded frame points at frame-src', () => {
+  const player = makePlayer({ tag: 'iframe', ar: '16/9', frame: true });
+  const ctx = makeContext({ players: [player], fetchImpl: 'resolve' });
+  runPlayerScript(html, ctx);
+  ctx.__timers[0].fn();
+  eq(
+    player._hint.textContent,
+    'embed did not load: host reachable, frame refused (check frame-src)',
+    'refused framing is named as such'
+  );
+});
+
+test('falls back to a plain message when fetch is unavailable', () => {
+  const player = makePlayer({ tag: 'iframe', ar: '16/9', frame: true });
+  const ctx = makeContext({ players: [player] });
+  delete ctx.fetch;
+  runPlayerScript(html, ctx);
+  ctx.__timers[0].fn();
+  eq(player._hint.textContent, 'embed did not load (blocked or deferred)', 'still reports');
+});
+
+test('loaded frames are never probed', () => {
+  const player = makePlayer({ tag: 'iframe', ar: '16/9', frame: true });
+  const ctx = makeContext({ players: [player] });
+  runPlayerScript(html, ctx);
+  player.dataset.loaded = '1';
+  ctx.__timers[0].fn();
+  eq(ctx.__fetchCalls.length, 0, 'no probe for a loaded frame');
 });
 
 test('loaded mark survives being read as a string', () => {
