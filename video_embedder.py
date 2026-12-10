@@ -4,7 +4,7 @@ author: Insecure Erasure
 description: Uses yt-dlp (and a page-URL → embed-URL resolver) to extract video metadata from supported sites and returns a Rich UI embed that Open WebUI renders inline.
 required_open_webui_version: 0.5.0
 requirements: yt-dlp, httpx
-version: 0.5.2
+version: 0.5.3
 licence: MIT
 """
 
@@ -573,14 +573,24 @@ def _aspect_ratio(width: int | None, height: int | None) -> str:
 
 
 def _build_iframe_html(embed_url: str, title: str = "", width: int | None = None, height: int | None = None) -> str:
-    """Build a `.player` fragment containing a site iframe embed."""
+    """Build a `.player` fragment containing a site iframe embed.
+
+    No `loading="lazy"`: inside the chat's sandboxed iframe the player sits in
+    a box that starts at zero height (and stacked players sit below the fold),
+    so a lazy iframe can be deferred indefinitely — which renders as a black
+    rectangle with no network request. Eager is correct here.
+
+    The `.hint` underneath the frame exists so an empty box can be told apart
+    from a black one: it stays visible when the iframe never loads.
+    """
     src = html.escape(embed_url, quote=True)
     safe_title = html.escape(title, quote=True)
     ar = _aspect_ratio(width, height)
     return (
         f'<div class="player" data-ar="{ar}">'
         f'<iframe src="{src}" title="{safe_title}" allow="autoplay;fullscreen" '
-        f'allowfullscreen loading="lazy"></iframe>'
+        f'allowfullscreen></iframe>'
+        f'<div class="hint">loading embed…</div>'
         f"</div>"
     )
 
@@ -624,8 +634,9 @@ def _build_player_document(players: list[str]) -> str:
 html,body{{height:100%;overflow:hidden;margin:0;padding:0}}
 body{{display:flex;align-items:center;justify-content:center;padding:16px;background:transparent}}
 #stack{{display:flex;flex-direction:column;align-items:center;gap:16px}}
-.player{{max-width:100%;overflow:hidden;border-radius:12px;background:#000}}
-.player video,.player iframe{{display:block;width:100%;height:100%;border:0;object-fit:contain;border-radius:12px;background:#000}}
+.player{{position:relative;max-width:100%;overflow:hidden;border-radius:12px;background:#111}}
+.player video,.player iframe{{position:relative;z-index:1;display:block;width:100%;height:100%;border:0;object-fit:contain;border-radius:12px;background:#000}}
+.player .hint{{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#8b8b8b;font:12px/1.4 system-ui,sans-serif;pointer-events:none}}
 </style>
 </head>
 <body>
@@ -661,6 +672,19 @@ for(const v of document.querySelectorAll('video')){{
   v.addEventListener('loadedmetadata',fit);
   v.addEventListener('loadeddata',fit);
   v.addEventListener('canplay',fit);
+}}
+// An iframe that never fires `load` was blocked (CSP frame-src) or deferred:
+// say so, instead of leaving a black rectangle the user cannot interpret.
+// A frame that loads but paints nothing is the site's problem, not ours — the
+// hint is covered by the frame either way, so it only speaks for "never loaded".
+for(const p of players){{
+  const f=p.querySelector('iframe'),hint=p.querySelector('.hint');
+  if(!f||!hint)continue;
+  f.addEventListener('load',function(){{hint.textContent='';}});
+  if(typeof setTimeout==='function')setTimeout(function(){{
+    if(!hint.textContent)return;
+    hint.textContent='embed did not load (blocked or deferred)';
+  }},8000);
 }}
 window.addEventListener('load',fit);
 addEventListener('resize',fit);

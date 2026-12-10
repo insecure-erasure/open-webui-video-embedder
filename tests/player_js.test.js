@@ -48,15 +48,27 @@ function close(actual, expected, tol, msg) {
 // ---------------------------------------------------------------------------
 // Minimal DOM mock
 // ---------------------------------------------------------------------------
-function makePlayer({ tag = 'iframe', ar = null, video = null, clientWidth = null } = {}) {
+function makePlayer({ tag = 'iframe', ar = null, video = null, clientWidth = null, frame = false } = {}) {
   const listeners = {};
+  const hint = frame ? { textContent: 'loading embed…' } : null;
+  const iframe = frame
+    ? {
+        _listeners: listeners,
+        addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+        _fire(type) { (listeners[type] || []).forEach((fn) => fn()); },
+      }
+    : null;
   const p = {
     dataset: {},
     style: {},
     tag,
     _listeners: listeners,
+    _iframe: iframe,
+    _hint: hint,
     querySelector(sel) {
       if (sel === 'video' && tag === 'video') return video;
+      if (sel === 'iframe') return iframe;
+      if (sel === '.hint') return hint;
       return null;
     },
   };
@@ -80,6 +92,7 @@ function makeVideo({ videoWidth = 0, videoHeight = 0 } = {}) {
 
 function makeContext({ players = [], clientWidth = 800, availHeight = 800, screenHeight = 800, scrollHeight = 400, stackHeight = null } = {}) {
   const messages = [];
+  const timers = [];
   const windowListeners = {};
   const globalListeners = {};
   const videos = players
@@ -114,6 +127,7 @@ function makeContext({ players = [], clientWidth = 800, availHeight = 800, scree
       postMessage(msg, target) { messages.push({ msg, target }); },
     },
     addEventListener(type, fn) { (globalListeners[type] = globalListeners[type] || []).push(fn); },
+    setTimeout(fn, ms) { timers.push({ fn, ms }); },
     ResizeObserver: class {
       constructor(fn) { this._fn = fn; }
       observe(el) { el._observed = (el._observed || 0) + 1; }
@@ -121,6 +135,7 @@ function makeContext({ players = [], clientWidth = 800, availHeight = 800, scree
     },
     // helpers exposed to the test
     __messages: messages,
+    __timers: timers,
     __windowListeners: windowListeners,
     __globalListeners: globalListeners,
     __videos: videos,
@@ -297,6 +312,43 @@ test('ResizeObserver refit reflects new container width', () => {
   ctx.document.documentElement.clientWidth = 700;
   storedFn();
   eq(player.style.width, '700px', 'refit to 700');
+});
+
+// --- 9. iframe hint: distinguishes "never loaded" from "black player" -----
+test('hint is cleared once the iframe fires load', () => {
+  const player = makePlayer({ tag: 'iframe', ar: '16/9', frame: true });
+  const ctx = makeContext({ players: [player] });
+  runPlayerScript(html, ctx);
+  eq(player._hint.textContent, 'loading embed…', 'hint present before load');
+  player._iframe._fire('load');
+  eq(player._hint.textContent, '', 'hint cleared after load');
+});
+
+test('hint reports a blocked/deferred embed when load never fires', () => {
+  const player = makePlayer({ tag: 'iframe', ar: '16/9', frame: true });
+  const ctx = makeContext({ players: [player] });
+  runPlayerScript(html, ctx);
+  eq(ctx.__timers.length, 1, 'one watchdog timer per iframe');
+  eq(ctx.__timers[0].ms, 8000, 'watchdog delay');
+  ctx.__timers[0].fn();
+  eq(player._hint.textContent, 'embed did not load (blocked or deferred)', 'failure is visible');
+});
+
+test('hint stays empty when the load arrived before the watchdog', () => {
+  const player = makePlayer({ tag: 'iframe', ar: '16/9', frame: true });
+  const ctx = makeContext({ players: [player] });
+  runPlayerScript(html, ctx);
+  player._iframe._fire('load');
+  ctx.__timers[0].fn();
+  eq(player._hint.textContent, '', 'watchdog never overwrites a loaded frame');
+});
+
+test('video players get no hint and no watchdog', () => {
+  const video = makeVideo({ videoWidth: 1920, videoHeight: 1080 });
+  const player = makePlayer({ tag: 'video', video });
+  const ctx = makeContext({ players: [player] });
+  runPlayerScript(html, ctx);
+  eq(ctx.__timers.length, 0, 'no iframe, no watchdog');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

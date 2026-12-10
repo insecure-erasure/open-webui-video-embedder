@@ -123,8 +123,10 @@ The returned document contains one `.player` per video:
 
 | Player | Used for |
 |---|---|
-| `<iframe>` | Sites with known embed URLs (autoplay + fullscreen allowed) |
+| `<iframe>` | Sites with known embed URLs (eager — never `loading="lazy"`) |
 | `<video>` | Direct MP4 and HLS stream embeds (`autoplay muted loop playsinline controls`) |
+
+Each iframe ships a `.hint` label underneath it (`loading embed…`). If the frame never fires `load` — CSP `frame-src`, a deferred lazy frame, a blocked request — the label stays and changes after 8s to `embed did not load (blocked or deferred)`. A frame that loads but paints black covers the label, so the two cases can be told apart by eye instead of guessing.
 
 Each player is sized by a single script that:
 

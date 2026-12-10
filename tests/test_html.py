@@ -29,6 +29,17 @@ class TestBuildIframeHtml:
         assert "iframe" in html
         assert 'title=""' in html
 
+    def test_no_lazy_loading(self):
+        # A lazy iframe inside a zero-height sandboxed box can be deferred
+        # indefinitely, which renders as a black rectangle with no request.
+        html = _build_iframe_html("https://x.com/e")
+        assert "loading=" not in html
+
+    def test_ships_a_hint_for_a_frame_that_never_loads(self):
+        html = _build_iframe_html("https://x.com/e")
+        assert '<div class="hint">' in html
+        assert "loading embed" in html
+
     def test_aspect_ratio_from_dimensions(self):
         html = _build_iframe_html("https://x.com/e", width=1080, height=1920)
         assert 'data-ar="9/16"' in html
