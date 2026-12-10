@@ -137,6 +137,15 @@ Each iframe ships a `.hint` label underneath it (`loading embed…`). If the fra
 
 The probe is a `no-cors` fetch of the frame `src`, then — when that fails — a 1px image from the same origin. `connect-src` gates the fetch, `frame-src` gates the frame and `img-src` gates the image, so the three answers name the layer without DevTools. A frame that loads but paints black covers the label, so those two cases are distinguishable by eye instead of by guesswork.
 
+`<video>` players ship the same hint and use the element's own `error` event, because a source that cannot be fetched renders as a black box with dead controls:
+
+| Hint | Media error |
+|---|---|
+| `video blocked: network error (source unreachable or link expired)` | `MEDIA_ERR_NETWORK` — CDN unreachable, or the signed URL expired |
+| `video source rejected (403/404, expired link or unsupported format)` | `MEDIA_ERR_SRC_NOT_SUPPORTED` |
+| `video could not be decoded` | `MEDIA_ERR_DECODE` |
+| `video failed to load` | anything else |
+
 The load mark is set by the iframe's own `onload` (`data-loaded` on the wrapper) and the hint is hidden by CSS: a listener registered by the document script can be attached **after** a fast frame has already loaded, which would report a false "did not load" on exactly the frames that worked.
 
 Each player is sized by a single script that:

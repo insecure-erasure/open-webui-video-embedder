@@ -4,7 +4,7 @@ author: Insecure Erasure
 description: Uses yt-dlp (and a page-URL → embed-URL resolver) to extract video metadata from supported sites and returns a Rich UI embed that Open WebUI renders inline.
 required_open_webui_version: 0.5.0
 requirements: yt-dlp, httpx
-version: 0.5.6
+version: 0.5.7
 licence: MIT
 """
 
@@ -601,12 +601,19 @@ def _build_iframe_html(embed_url: str, title: str = "", width: int | None = None
 
 
 def _build_video_html(video_url: str, width: int | None = None, height: int | None = None) -> str:
-    """Build a `.player` fragment containing a native `<video>` element (MP4 or HLS)."""
+    """Build a `.player` fragment containing a native `<video>` element (MP4 or HLS).
+
+    Ships the same `.hint` as the iframe player: a `<video>` whose source is
+    unreachable (expired signed URL, CDN blocked, 403) renders as a black box
+    with dead controls, which says nothing about why. The script below turns
+    the element's own `error` event into text.
+    """
     src = html.escape(video_url, quote=True)
     ar = _aspect_ratio(width, height)
     return (
         f'<div class="player" data-ar="{ar}">'
         f'<video src="{src}" autoplay muted loop playsinline controls preload="metadata"></video>'
+        f'<div class="hint">loading video…</div>'
         f"</div>"
     )
 
@@ -678,6 +685,21 @@ for(const v of document.querySelectorAll('video')){{
   v.addEventListener('loadedmetadata',fit);
   v.addEventListener('loadeddata',fit);
   v.addEventListener('canplay',fit);
+  // Mark the frame as loaded so the hint disappears, and explain a failure
+  // instead of leaving a black box: code 2 is the network/CDN, code 4 is a
+  // source rejected as unusable (403, 404, expired token, bad container).
+  v.addEventListener('loadeddata',function(){{
+    if(v.parentNode&&v.parentNode.dataset)v.parentNode.dataset.loaded=1;
+  }});
+  v.addEventListener('error',function(){{
+    const p=v.parentNode,hint=p&&p.querySelector?p.querySelector('.hint'):null;
+    if(!hint)return;
+    const code=v.error&&v.error.code;
+    hint.textContent=code===2?'video blocked: network error (source unreachable or link expired)'
+      :code===3?'video could not be decoded'
+      :code===4?'video source rejected (403/404, expired link or unsupported format)'
+      :'video failed to load';
+  }});
 }}
 // An iframe that never fires `load` was blocked, and "blocked" has layers:
 // the browser's `frame-src` refuses to frame the host, or the document cannot

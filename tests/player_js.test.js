@@ -48,9 +48,11 @@ function close(actual, expected, tol, msg) {
 // ---------------------------------------------------------------------------
 // Minimal DOM mock
 // ---------------------------------------------------------------------------
-function makePlayer({ tag = 'iframe', ar = null, video = null, clientWidth = null, frame = false } = {}) {
+function makePlayer({ tag = 'iframe', ar = null, video = null, clientWidth = null, frame = false, hint = false } = {}) {
   const listeners = {};
-  const hint = frame ? { textContent: 'loading embed…' } : null;
+  const hintEl = frame || hint
+    ? { textContent: tag === 'video' ? 'loading video…' : 'loading embed…' }
+    : null;
   const iframe = frame
     ? {
         src: 'https://vk.com/video_ext.php?oid=-1&id=2',
@@ -66,17 +68,18 @@ function makePlayer({ tag = 'iframe', ar = null, video = null, clientWidth = nul
     tag,
     _listeners: listeners,
     _iframe: iframe,
-    _hint: hint,
+    _hint: hintEl,
     querySelector(sel) {
       if (sel === 'video' && tag === 'video') return video;
       if (sel === 'iframe') return iframe;
-      if (sel === '.hint') return hint;
+      if (sel === '.hint') return hintEl;
       return null;
     },
   };
   if (ar) p.dataset.ar = ar;
   if (tag === 'video' && video) {
     video._player = p;
+    video.parentNode = p; // the script reads v.parentNode to mark the frame
   }
   return p;
 }
@@ -422,6 +425,47 @@ test('video players get no hint and no watchdog', () => {
   const ctx = makeContext({ players: [player] });
   runPlayerScript(html, ctx);
   eq(ctx.__timers.length, 0, 'no iframe, no watchdog');
+});
+
+// --- 10. <video> failures explain themselves ------------------------------
+test('video network error (code 2) names the network', () => {
+  const video = makeVideo({ videoWidth: 1920, videoHeight: 1080 });
+  const player = makePlayer({ tag: 'video', video, hint: true });
+  const ctx = makeContext({ players: [player] });
+  runPlayerScript(html, ctx);
+  video.error = { code: 2 };
+  video._fire('error');
+  eq(player._hint.textContent,
+     'video blocked: network error (source unreachable or link expired)', 'code 2');
+});
+
+test('video source rejected (code 4) names the source', () => {
+  const video = makeVideo({ videoWidth: 1920, videoHeight: 1080 });
+  const player = makePlayer({ tag: 'video', video, hint: true });
+  const ctx = makeContext({ players: [player] });
+  runPlayerScript(html, ctx);
+  video.error = { code: 4 };
+  video._fire('error');
+  eq(player._hint.textContent,
+     'video source rejected (403/404, expired link or unsupported format)', 'code 4');
+});
+
+test('unknown video error code still reports something', () => {
+  const video = makeVideo({ videoWidth: 1920, videoHeight: 1080 });
+  const player = makePlayer({ tag: 'video', video, hint: true });
+  const ctx = makeContext({ players: [player] });
+  runPlayerScript(html, ctx);
+  video._fire('error');
+  eq(player._hint.textContent, 'video failed to load', 'no error object');
+});
+
+test('loadeddata marks the frame so the hint is hidden', () => {
+  const video = makeVideo({ videoWidth: 1920, videoHeight: 1080 });
+  const player = makePlayer({ tag: 'video', video, hint: true });
+  const ctx = makeContext({ players: [player] });
+  runPlayerScript(html, ctx);
+  video._fire('loadeddata');
+  eq(player.dataset.loaded, 1, 'mark set on the wrapper');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);
