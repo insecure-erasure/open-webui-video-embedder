@@ -4,13 +4,14 @@ author: Insecure Erasure
 description: Uses yt-dlp (and a page-URL → embed-URL resolver) to extract video metadata from supported sites and returns a Rich UI embed that Open WebUI renders inline.
 required_open_webui_version: 0.5.0
 requirements: yt-dlp, httpx
-version: 0.5.1
+version: 0.5.2
 licence: MIT
 """
 
 import asyncio
 import datetime
 import html
+import json
 import logging
 import math
 import re
@@ -216,6 +217,8 @@ def _resolve_embed_url(url: str) -> str | None:
 
 _VK_EMBED = "https://vk.com/video_ext.php?oid={oid}&id={vid}"
 
+_VK_HASH_METHOD = "video.getHashes"
+
 _UKDEVILZ_STREAM_RE = re.compile(
     r"https://[\w.-]*pvvstream\.pro/videos/(?P<oid>-?\d+)/(?P<vid>\d+)/v(?:id|tr)_(?P<res>\d+)p\.mp4[^\"]*"
 )
@@ -233,6 +236,33 @@ def _resolve_vk_iframe(url: str) -> str | None:
     match = re.search(r"/video(?P<oid>-?\d+)_(?P<vid>\d+)", parts.path)
     if match:
         return _VK_EMBED.format(oid=match.group("oid"), vid=match.group("vid"))
+    return None
+
+
+def _vk_video_hash(body: str) -> str | None:
+    """Per-video access hash from VK's embed bootstrap (`apiPrefetchCache`).
+
+    VK's own embed page mints this for the requested video and the classic
+    embed URL accepts it as `&hash=`. It is **not** a validity signal (VK hands
+    out one for an id that does not exist), but it is the token VK's player is
+    built around, so sending it removes one reason for playback to be refused.
+    """
+    idx = body.find("apiPrefetchCache")
+    if idx < 0:
+        return None
+    start = body.find("[", idx)
+    if start < 0:
+        return None
+    try:
+        entries, _ = json.JSONDecoder().raw_decode(body[start:])
+    except ValueError:
+        return None
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict) or entry.get("method") != _VK_HASH_METHOD:
+            continue
+        value = (entry.get("response") or {}).get("video")
+        if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value):
+            return value
     return None
 
 
@@ -398,6 +428,18 @@ def _probe_embed(embed_url: str) -> dict:
     probe["final_url"] = final_url
     if final_url and final_url != embed_url:
         probe["warnings"].append(f"embed page redirected to {final_url}")
+
+    # VK ships a bootstrap instead of a player: the page always answers 200 and
+    # its config API replies the same for a missing video, so "no marker" here
+    # is the ceiling, not a verdict. Grab the access hash while we have the page.
+    if _host_matches(_host(embed_url), ("vk.com",)):
+        probe["video_hash"] = _vk_video_hash(body)
+        if probe["player_detected"] is None:
+            probe["warnings"].append(
+                "VK builds the player in JS: the page returns 200 and its config API "
+                "answers identically for a video that does not exist, so validity "
+                "cannot be judged from here"
+            )
     return probe
 
 
@@ -802,6 +844,11 @@ def _process_resolved_embed(url: str, embed_url: str, probe: bool) -> dict:
                 "strategy": "iframe-resolved",
                 "probe": probe_info,
             }
+        # VK: the embed's own bootstrap carries the per-video access hash; the
+        # classic embed URL takes it as `&hash=`. Best effort, not a guarantee.
+        video_hash = probe_info.get("video_hash")
+        if video_hash and _host_matches(_host(embed_url), ("vk.com",)):
+            embed_url = f"{embed_url}&hash={video_hash}"
 
     return {
         "embed_html": _build_iframe_html(embed_url),
@@ -986,6 +1033,8 @@ class Tools:
             if probe:
                 row["http_status"] = probe.get("http_status")
                 row["player_detected"] = probe.get("player_detected")
+                if probe.get("video_hash"):
+                    row["video_hash"] = probe["video_hash"]
                 if probe.get("final_url") and probe.get("final_url") != r.get("embed_url"):
                     row["final_url"] = probe["final_url"]
             if "error" in r:

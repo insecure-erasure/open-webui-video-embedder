@@ -153,7 +153,8 @@ Both were reported as "impossible to embed". They fail for unrelated reasons, an
 
 Consequences encoded in the code:
 
-- `_resolve_vk_iframe` handles `vk.com/video-<oid>_<vid>` and `video_ext.php?oid=&id=`. VK never goes through yt-dlp for playback. The probe only ever sees VK's JS shell, so it reports `player_detected: null` — **playback must be confirmed in the browser**, this one cannot be proven server-side.
+- `_resolve_vk_iframe` handles `vk.com/video-<oid>_<vid>` and `video_ext.php?oid=&id=`. VK never goes through yt-dlp for playback. The probe also pulls the per-video access `hash` out of VK's embed bootstrap (`video.getHashes`) and appends it as `&hash=`: it is not a validity signal (VK hands one out for an id that does not exist), but it is the token the player is built around, so sending it removes one reason for playback to be refused.
+- What the probe can never tell you about VK: the page is a JS bootstrap that answers `200` for any id, and its config API replies identically for a missing video. `player_detected: null` is the ceiling here — **playback must be confirmed in the browser**, and a black frame on VK is a sandbox/JS question, not an extraction one.
 - `_resolve_ukdevilz_stream` fetches the watch page once and picks the highest `vid_<res>p.mp4` **belonging to that video** (the page also lists other videos' files). It sets `render_required: html-document`, and `embed_mode=url` honours it: a bare-URL render would send Open WebUI's Referer and get `403`.
 
 What this does *not* claim: that VK plays in every sandbox configuration. The embed page is fetched by the browser, so sandbox flags still apply — that is the part no server-side check can settle.

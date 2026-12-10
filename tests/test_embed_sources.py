@@ -338,3 +338,64 @@ class TestUkdevilz:
         result = self._process(monkeypatch, body="<html>layout changed</html>")
         assert "error" in result
         assert result["strategy"] == "video-resolved"
+
+
+# ─── VK: the access hash from the embed bootstrap ─────────────────────────
+
+VK_BOOTSTRAP = '''<script> window.cur.apiPrefetchCache = [
+ {"method":"video.getPlayerConfig","request":{"module":"embed"},"version":"5.291","response":{"config":{"core":{}}}},
+ {"method":"video.getHashes","request":{"video":"-178157222_456239081"},"version":"5.291","response":{"csrf":"765f60c9e9c39b0d4f","video":"a36d6392179a05bfec783028a11f4e4b"}}
+];
+window.apiPrefetchReadyResolve();
+</script>'''
+
+
+class TestVkHash:
+    def test_extracts_the_hash(self):
+        from video_embedder import _vk_video_hash
+        assert _vk_video_hash(VK_BOOTSTRAP) == "a36d6392179a05bfec783028a11f4e4b"
+
+    @pytest.mark.parametrize("body", [
+        "<html>no bootstrap</html>",
+        "apiPrefetchCache = [",
+        'apiPrefetchCache = [{"method":"video.getHashes","response":{"video":"not-hex"}}]',
+        'apiPrefetchCache = [{"method":"video.getPlayerConfig","response":{"video":"a36d6392179a05bfec783028a11f4e4b"}}]',
+    ])
+    def test_missing_or_odd_bootstrap(self, body):
+        from video_embedder import _vk_video_hash
+        assert _vk_video_hash(body) is None
+
+    def test_embed_url_gets_the_hash_appended(self):
+        with patch("video_embedder._probe_embed",
+                   return_value={"http_status": 200, "final_url": "", "player_detected": None,
+                                 "video_hash": "a36d6392179a05bfec783028a11f4e4b",
+                                 "warnings": []}), \
+             patch("video_embedder._run_ytdlp", side_effect=AssertionError("no yt-dlp")):
+            result = _process_url("https://vk.com/video-178157222_456239081")
+        assert result["embed_url"] == (
+            "https://vk.com/video_ext.php?oid=-178157222&id=456239081"
+            "&hash=a36d6392179a05bfec783028a11f4e4b"
+        )
+        assert "hash=a36d6392179a05bfec783028a11f4e4b" in result["embed_html"]
+
+    def test_hash_is_not_appended_to_other_hosts(self):
+        with patch("video_embedder._probe_embed",
+                   return_value={"http_status": 200, "final_url": "", "player_detected": True,
+                                 "video_hash": "a36d6392179a05bfec783028a11f4e4b",
+                                 "warnings": []}):
+            result = _process_url("https://www.eporner.com/video-9e5hw5gmbQe/x/")
+        assert "hash=" not in result["embed_url"]
+
+    def test_probe_flags_vk_as_server_side_unverifiable(self, monkeypatch):
+        monkeypatch.setattr("video_embedder._fetch_embed_page",
+                            lambda url: (200, url, VK_BOOTSTRAP))
+        probe = _probe_embed("https://vk.com/video_ext.php?oid=-1&id=2")
+        assert probe["player_detected"] is None
+        assert probe["video_hash"] == "a36d6392179a05bfec783028a11f4e4b"
+        assert any("cannot be judged from here" in w for w in probe["warnings"])
+
+    def test_probe_does_not_add_the_note_for_other_hosts(self, monkeypatch):
+        monkeypatch.setattr("video_embedder._fetch_embed_page",
+                            lambda url: (200, url, VK_BOOTSTRAP))
+        probe = _probe_embed("https://www.eporner.com/embed/9e5hw5gmbQe/")
+        assert "video_hash" not in probe
