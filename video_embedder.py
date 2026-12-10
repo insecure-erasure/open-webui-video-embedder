@@ -4,7 +4,7 @@ author: Insecure Erasure
 description: Uses yt-dlp (and a page-URL → embed-URL resolver) to extract video metadata from supported sites and returns a Rich UI embed that Open WebUI renders inline.
 required_open_webui_version: 0.5.0
 requirements: yt-dlp, httpx
-version: 0.5.8
+version: 0.5.9
 licence: MIT
 """
 
@@ -474,6 +474,17 @@ def _probe_embed(embed_url: str) -> dict:
                 "answers identically for a video that does not exist, so validity "
                 "cannot be judged from here"
             )
+        # Confirmed against a real 18+ video: VK's player needs a session to
+        # confirm age, and a sandboxed embed has an opaque origin — no cookies,
+        # no storage. The player renders its own "Видео недоступно" (video
+        # unavailable) inside the frame. VK exposes no anonymous signal for the
+        # age flag (not in the page, not in yt-dlp's age_limit), so this cannot
+        # be detected in advance; it can only be stated.
+        probe["warnings"].append(
+            "if this video is age-restricted VK will show 'Видео недоступно' inside the "
+            "frame: its player needs a session, and a sandboxed embed has no cookies. "
+            "VK exposes no signal to detect that in advance"
+        )
     return probe
 
 

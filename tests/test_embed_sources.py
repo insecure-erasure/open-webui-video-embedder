@@ -427,6 +427,9 @@ class TestVkHash:
         assert probe["player_detected"] is None
         assert probe["video_hash"] == "a36d6392179a05bfec783028a11f4e4b"
         assert any("cannot be judged from here" in w for w in probe["warnings"])
+        assert any("Видео недоступно" in w for w in probe["warnings"]), (
+            "the age-gate limitation must be stated for every VK embed"
+        )
 
     def test_probe_does_not_add_the_note_for_other_hosts(self, monkeypatch):
         monkeypatch.setattr("video_embedder._fetch_embed_page",
