@@ -419,12 +419,13 @@ test('loaded mark survives being read as a string', () => {
   eq(player._hint.textContent, 'loading embed…', 'truthy mark is enough');
 });
 
-test('video players get no hint and no watchdog', () => {
+test('video players get a state watchdog but never a network probe', () => {
   const video = makeVideo({ videoWidth: 1920, videoHeight: 1080 });
-  const player = makePlayer({ tag: 'video', video });
+  const player = makePlayer({ tag: 'video', video, hint: true });
   const ctx = makeContext({ players: [player] });
   runPlayerScript(html, ctx);
-  eq(ctx.__timers.length, 0, 'no iframe, no watchdog');
+  eq(ctx.__timers.length, 1, 'state watchdog');
+  eq(ctx.__fetchCalls.length, 0, 'no fetch probe for <video>');
 });
 
 // --- 10. <video> failures explain themselves ------------------------------
@@ -459,13 +460,49 @@ test('unknown video error code still reports something', () => {
   eq(player._hint.textContent, 'video failed to load', 'no error object');
 });
 
-test('loadeddata marks the frame so the hint is hidden', () => {
+test('a loaded but still frame is not marked as working', () => {
+  // loadeddata only means data arrived: a black box can still be black.
   const video = makeVideo({ videoWidth: 1920, videoHeight: 1080 });
   const player = makePlayer({ tag: 'video', video, hint: true });
   const ctx = makeContext({ players: [player] });
   runPlayerScript(html, ctx);
   video._fire('loadeddata');
-  eq(player.dataset.loaded, 1, 'mark set on the wrapper');
+  eq(player.dataset.loaded, undefined, 'no mark until the playhead moves');
+  eq(player._hint.textContent, 'video loaded, not playing yet…', 'says so');
+});
+
+test('a moving playhead marks the frame and hides the hint', () => {
+  const video = makeVideo({ videoWidth: 1920, videoHeight: 1080 });
+  const player = makePlayer({ tag: 'video', video, hint: true });
+  const ctx = makeContext({ players: [player] });
+  runPlayerScript(html, ctx);
+  video.currentTime = 1.2;
+  video._fire('timeupdate');
+  eq(player.dataset.loaded, 1, 'mark set when the playhead advances');
+});
+
+test('watchdog prints the element state when nothing happened', () => {
+  const video = makeVideo({ videoWidth: 0, videoHeight: 0 });
+  video.readyState = 1;
+  video.networkState = 2;
+  video.currentTime = 0;
+  const player = makePlayer({ tag: 'video', video, hint: true });
+  const ctx = makeContext({ players: [player] });
+  runPlayerScript(html, ctx);
+  ctx.__timers[ctx.__timers.length - 1].fn();
+  eq(player._hint.textContent, 'video: rs=1 ns=2 0x0 t=0.0s', 'readable state line');
+});
+
+test('watchdog never overwrites an error message', () => {
+  const video = makeVideo({ videoWidth: 1920, videoHeight: 1080 });
+  const player = makePlayer({ tag: 'video', video, hint: true });
+  const ctx = makeContext({ players: [player] });
+  runPlayerScript(html, ctx);
+  video.error = { code: 4 };
+  video._fire('error');
+  ctx.__timers[ctx.__timers.length - 1].fn();
+  eq(player._hint.textContent,
+     'video source rejected (403/404, expired link or unsupported format)', 'error wins');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

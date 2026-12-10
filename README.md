@@ -145,6 +145,10 @@ The probe is a `no-cors` fetch of the frame `src`, then — when that fails — 
 | `video source rejected (403/404, expired link or unsupported format)` | `MEDIA_ERR_SRC_NOT_SUPPORTED` |
 | `video could not be decoded` | `MEDIA_ERR_DECODE` |
 | `video failed to load` | anything else |
+| `video loaded, not playing yet…` | data arrived, no frame drawn yet |
+| `video: rs=1 ns=2 0x0 t=0.0s` | nothing happened after 8s: `readyState`, `networkState`, decoded size, playhead |
+
+A video is only marked as working when its playhead moves (`timeupdate` with `currentTime > 0.3`), not when data arrives: a black frame can be loaded and still black. Its hint sits **above** the frame, so a black-but-loaded video still shows the state line; iframe hints sit behind, because a loaded frame paints over them anyway.
 
 The load mark is set by the iframe's own `onload` (`data-loaded` on the wrapper) and the hint is hidden by CSS: a listener registered by the document script can be attached **after** a fast frame has already loaded, which would report a false "did not load" on exactly the frames that worked.
 

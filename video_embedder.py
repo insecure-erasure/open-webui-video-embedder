@@ -4,7 +4,7 @@ author: Insecure Erasure
 description: Uses yt-dlp (and a page-URL → embed-URL resolver) to extract video metadata from supported sites and returns a Rich UI embed that Open WebUI renders inline.
 required_open_webui_version: 0.5.0
 requirements: yt-dlp, httpx
-version: 0.6.0
+version: 0.6.1
 licence: MIT
 """
 
@@ -658,7 +658,7 @@ def _build_video_html(video_url: str, width: int | None = None, height: int | No
     return (
         f'<div class="player" data-ar="{ar}">'
         f'<video src="{src}" autoplay muted loop playsinline controls preload="metadata"></video>'
-        f'<div class="hint">loading video…</div>'
+        f'<div class="hint front">loading video…</div>'
         f"</div>"
     )
 
@@ -694,6 +694,7 @@ body{{display:flex;align-items:center;justify-content:center;padding:16px;backgr
 .player{{position:relative;max-width:100%;overflow:hidden;border-radius:12px;background:#111}}
 .player video,.player iframe{{position:relative;z-index:1;display:block;width:100%;height:100%;border:0;object-fit:contain;border-radius:12px;background:#000}}
 .player .hint{{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#8b8b8b;font:12px/1.4 system-ui,sans-serif;pointer-events:none}}
+.player .hint.front{{z-index:2;background:rgba(0,0,0,.55)}}
 .player[data-loaded] .hint{{display:none}}
 </style>
 </head>
@@ -730,14 +731,19 @@ for(const v of document.querySelectorAll('video')){{
   v.addEventListener('loadedmetadata',fit);
   v.addEventListener('loadeddata',fit);
   v.addEventListener('canplay',fit);
-  // Mark the frame as loaded so the hint disappears, and explain a failure
-  // instead of leaving a black box: code 2 is the network/CDN, code 4 is a
-  // source rejected as unusable (403, 404, expired token, bad container).
-  v.addEventListener('loadeddata',function(){{
-    if(v.parentNode&&v.parentNode.dataset)v.parentNode.dataset.loaded=1;
+  // A video element can load, paint nothing and say nothing: report the
+  // element's own state instead. readyState 0-1 = no data, 2-3 = buffering,
+  // 4 = playable; networkState 3 = no source at all; 0x0 = no metadata yet.
+  const vp=v.parentNode;
+  let failed=false;
+  const hintOf=function(){{return vp&&vp.querySelector?vp.querySelector('.hint'):null;}};
+  v.addEventListener('timeupdate',function(){{
+    // Only a moving playhead proves something is actually being drawn.
+    if(v.currentTime>0.3&&vp&&vp.dataset)vp.dataset.loaded=1;
   }});
   v.addEventListener('error',function(){{
-    const p=v.parentNode,hint=p&&p.querySelector?p.querySelector('.hint'):null;
+    failed=true;
+    const hint=hintOf();
     if(!hint)return;
     const code=v.error&&v.error.code;
     hint.textContent=code===2?'video blocked: network error (source unreachable or link expired)'
@@ -745,6 +751,17 @@ for(const v of document.querySelectorAll('video')){{
       :code===4?'video source rejected (403/404, expired link or unsupported format)'
       :'video failed to load';
   }});
+  v.addEventListener('loadeddata',function(){{
+    const hint=hintOf();
+    if(hint)hint.textContent='video loaded, not playing yet…';
+  }});
+  if(typeof setTimeout==='function')setTimeout(function(){{
+    if(failed||(vp&&vp.dataset&&vp.dataset.loaded))return;
+    const hint=hintOf();
+    if(!hint)return;
+    hint.textContent='video: rs='+v.readyState+' ns='+v.networkState+' '
+      +v.videoWidth+'x'+v.videoHeight+' t='+(v.currentTime||0).toFixed(1)+'s';
+  }},8000);
 }}
 // An iframe that never fires `load` was blocked, and "blocked" has layers:
 // the browser's `frame-src` refuses to frame the host, or the document cannot
