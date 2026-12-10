@@ -8,11 +8,14 @@ An [Open WebUI](https://openwebui.com/) tool that uses `yt-dlp` to extract video
 2. **YouTube URLs are handled without yt-dlp**: the video ID is extracted directly from the URL and the official `youtube.com/embed/<id>` iframe is built (yt-dlp's `extract_info` is unreliable for YouTube — bot checks / rate limiting can fail even for embeddable videos).
 3. For every other site it runs `yt-dlp` under the hood to extract metadata and available formats
 4. It selects the **best quality format** automatically and builds a self-contained player
-5. The tool returns a **Rich UI embed** (`HTMLResponse`) that Open WebUI renders inline in the chat as a sandboxed iframe — the LLM never sees the HTML
+5. The tool returns a **Rich UI embed** that Open WebUI renders inline in the chat as a sandboxed iframe. With `diagnostics` on (default) it returns `(HTMLResponse, report)`, so the LLM gets the real per-URL outcome — the middleware's own message is only a generic "success" and cannot be trusted on its own
 
 ## Supported embed modes
 
 The tool picks the best strategy depending on the source site:
+
+> Resolution order: YouTube fast-path → `_EMBED_RESOLVERS` (page URL → embed URL, still without yt-dlp) → yt-dlp. The first two never call the extractor, so they keep working when it is blocked.
+
 
 ### 🖼️ Iframe embed
 For sites with known embed URLs, the tool generates an `<iframe>` pointing to the platform's official embed page. No CORS issues.
@@ -23,6 +26,13 @@ The YouTube iframe uses `?rel=0` (hides related videos). It does **not** autopla
 
 ### ▶️ Direct video embed
 For sites that offer **direct HTTPS MP4** URLs (e.g., Vimeo), the tool generates a `<video>` tag using the highest-resolution MP4 available.
+
+### 🔗 Site page embed (resolved from the page URL)
+For hosts whose page URL already contains the id their embed route needs, the iframe is built **without yt-dlp** — the same idea as the YouTube fast-path. This is the only path that still embeds when the extractor is blocked, rate-limited or simply broken for that host.
+
+Those hosts are mapped in `_EMBED_RESOLVERS` (host, path pattern, embed URL template). Note that the id the embed route wants is not always the numeric id in the page URL, so each mapping is written against a real page, not guessed.
+
+Because yt-dlp is skipped, these embeds have **no title and no dimensions**: they use the 16/9 default aspect ratio.
 
 ### 📡 HLS stream embed
 For sites that only provide HLS streams (`.m3u8`), the tool falls back to a `<video>` tag pointing to the HLS URL (e.g., Dailymotion).
@@ -57,6 +67,19 @@ Behavior:
 - A **failed HEAD check** (DNS, timeout, network) is NOT treated as a 4xx — the embed proceeds anyway, since an unverifiable stream may still play.
 - **Platform iframes** (e.g. YouTube) and the **YouTube fast-path** skip the stream HEAD entirely: the embed page handles its own errors.
 
+### Embed page probe (resolved path)
+
+Before shipping an iframe built from `_EMBED_RESOLVERS`, the embed page is fetched once (`_probe_embed`, browser `User-Agent`, redirects followed) and classified by `_classify_embed_page`:
+
+| What the page looks like | `player_detected` | Outcome |
+|---|---|---|
+| 4xx/5xx | `false` | skipped, labelled `HTTP 4xx Phrase` |
+| 2xx with a dead marker (`has been deleted`, `embed404`, …) | `false` | skipped: `embed page reports no playable video` |
+| 2xx with a player marker (`<video`, `.mp4`, `video-js`, `kt_player`, `flashvars`, `jwplayer`, `flowplayer`) | `true` | embedded |
+| 2xx with no marker at all | `null` | embedded **with a warning** — a JS-built player leaves nothing in the static HTML, so "unknown" is not "broken" |
+
+This exists because status codes lie: some hosts answer `200` with a small "this video has been deleted" page instead of a 404. Bare `player` is deliberately **not** a marker — an invalid embed page can mention the word once while containing nothing playable.
+
 ## Usage (Open WebUI)
 
 Once installed as an Open WebUI tool, the function `embed_videos` becomes available to the LLM:
@@ -68,7 +91,29 @@ embed_videos(urls=["https://www.youtube.com/watch?v=...", "https://vimeo.com/...
 **Parameters:**
 - `urls` — list of video page URLs to process
 
-**Returns:** a **Rich UI embed** (`HTMLResponse`) — the player(s) render inline in the chat via a sandboxed iframe. This is a terminal result: the LLM receives only the middleware's generic message and does not need to reproduce any HTML.
+**Returns:** a **Rich UI embed** — the player(s) render inline in the chat via a sandboxed iframe. By default the tool returns `(HTMLResponse, report)`, so the LLM receives a per-URL outcome (`status`, `strategy`, `render`, `http_status`, `player_detected`, `warnings`) instead of a blind success message.
+
+```json
+{
+  "status": "ok | partial | failed",
+  "mode": "srcdoc | url",
+  "results": [
+    {
+      "url": "https://…/video/…",
+      "status": "ok",
+      "strategy": "iframe-resolved | iframe-yt-dlp | video | yt-dlp",
+      "render": "bare-url | html-document",
+      "embed_url": "https://…/embed/…",
+      "http_status": 200,
+      "player_detected": true,
+      "warnings": []
+    }
+  ],
+  "note": "http_status and player_detected describe the embed page as served to the server, not the player rendered in the browser: playback is not verified here."
+}
+```
+
+`player_detected` is tri-state: `true` (player markup found), `false` (page says the video is gone / rejects the request), `null` (cannot tell from the static HTML).
 
 ## Embed HTML
 
@@ -123,6 +168,9 @@ node tests/player_js.test.js /tmp/player.html   # JS tests (needs the HTML dump 
 
 The **Python suite** covers:
 - **Iframe path** — sites with known embed URLs
+- **Site page embed** — page URL → embed URL resolution, including ids that must not be mistaken for the numeric one in the page URL (`tests/test_embed_sources.py`)
+- **Embed page probe** — 4xx, "video deleted" pages served with `200`, JS-built players (unknown, not broken) and the browser `User-Agent` requirement
+- **Diagnostics** — `(HTMLResponse, report)` shape, `embed_mode=url` (bare URL embeds, mixing with `<video>` documents), and the no-tuple fallback
 - **Direct MP4 path** — sites like Vimeo offering direct HTTPS MP4 files
 - **HLS path** — sites like Dailymotion with only HLS/m3u8 streams
 - **Webm fallback** — when webm is the best available format
@@ -141,7 +189,34 @@ production.
 
 ### Configuration
 
-The tool currently exposes **no configurable valves** (the `Valves` class is empty) and has no external configuration. All behavior is built in.
+The tool exposes three valves:
+
+| Valve | Default | Meaning |
+|---|---|---|
+| `embed_mode` | `srcdoc` | `srcdoc` inlines the player document as HTML; `url` hands the site's own embed URL to the frontend so the iframe is a real navigation (see below) |
+| `diagnostics` | `true` | return `(HTMLResponse, report)`; set to `false` if the deployed Open WebUI build predates tuple support (without it the embed disappears) |
+| `probe_embeds` | `true` | fetch the embed page before embedding it (resolver path only); one extra request per URL |
+
+## Experiment: `embed_mode=url` (prospective)
+
+Open WebUI renders an embed item two ways, decided per item in `FullHeightIframe.svelte`: a string starting with `http(s)://` becomes `<iframe src=…>`, anything else becomes `<iframe srcdoc=…>`.
+
+The `srcdoc` path (the default) has a consequence that is easy to miss: the player document's URL is `about:srcdoc`, so when it navigates the inner iframe the browser has **no referrer to send**, and the whole tree runs with an opaque origin (the sandbox has no `allow-same-origin` by default, and sandbox flags are inherited by nested iframes). Adding `referrerpolicy` to the generated iframe cannot fix that — a policy can only withhold a referrer, never create one.
+
+The `url` path avoids it: the iframe is a real navigation to the site's embed page, so the browser sends the site's own `Referer` and the page keeps its normal origin.
+
+Trade-off, so it is not a free win: Open WebUI gives a `src` iframe no height (a tool cannot size it), so URL embeds are ~150px tall, and `<video>` players (direct MP4/HLS) cannot be rendered this way — they stay in the HTML document. In `url` mode the tool therefore emits a mixed `embeds` event: bare URLs for site pages, one HTML document for the rest.
+
+Cookie/storage access for the embedded site still requires the Open WebUI setting `iframeSandboxAllowSameOrigin`. Note that enabling it globally also makes `HTMLResponse` embeds same-origin with Open WebUI, which is a security decision for the administrator, not something this tool should assume.
+
+### How to compare the two modes
+
+Start with YouTube: it is known to be referrer-sensitive (missing-referrer embeds fail with a player error instead of playing), it has no age gate, and the fast-path needs no yt-dlp, so it isolates the render path from the extractor.
+
+1. Run the same URL twice, once per `embed_mode`, in the same deployment.
+2. In DevTools → Network, compare the request to the embed URL: is a `Referer` sent?
+3. Compare playback. If `url` plays and `srcdoc` does not, the sandbox/referrer caused it. If both fail, test the site's URL directly in a tab — and try `iframeSandboxAllowSameOrigin` before touching more code.
+4. `player_detected: true` proves the server got a player page; it does **not** prove the browser renders it.
 
 ## License
 

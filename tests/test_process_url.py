@@ -26,6 +26,21 @@ def _mock_stream_check():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _mock_embed_probe():
+    """No network in tests: the embed page probe assumes a healthy player page."""
+    with patch(
+        "video_embedder._probe_embed",
+        return_value={
+            "http_status": 200,
+            "final_url": "",
+            "player_detected": True,
+            "warnings": [],
+        },
+    ):
+        yield
+
+
 # ─── Fixtures: real video data ────────────────────────────────────────────
 
 @pytest.fixture
@@ -350,13 +365,36 @@ class TestEmbedVideosResponses:
             {"error": "HTTP 404 Not Found"},
         ]
         result = self._run(tool, ["https://a.example/v1", "https://b.example/v2"], mock_results=results)
-        assert isinstance(result, HTMLResponse)
+        response, report = result
+        assert isinstance(response, HTMLResponse)
+        assert report["status"] == "partial"
+        assert [row["status"] for row in report["results"]] == ["ok", "failed"]
+        assert report["results"][1]["error"] == "HTTP 404 Not Found"
 
     def test_all_succeed_returns_html_response(self):
         tool = Tools()
         results = [{"embed_html": "<div class=\"player\"></div>", "metadata": {}}]
         result = self._run(tool, ["https://a.example/v1"], mock_results=results)
+        response, report = result
+        assert isinstance(response, HTMLResponse)
+        assert report["status"] == "ok"
+        assert response.headers["Content-Disposition"] == "inline"
+
+    def test_diagnostics_off_returns_bare_html_response(self):
+        tool = Tools()
+        tool.valves = tool.Valves(diagnostics=False)
+        results = [{"embed_html": "<div class=\"player\"></div>", "metadata": {}}]
+        result = self._run(tool, ["https://a.example/v1"], mock_results=results)
         assert isinstance(result, HTMLResponse)
+
+    def test_report_flags_html_document_as_referrerless(self):
+        tool = Tools()
+        results = [{"embed_url": "https://a.example/embed/1", "embed_html": "<div></div>"}]
+        result = self._run(tool, ["https://a.example/v1"], mock_results=results)
+        _, report = result
+        row = report["results"][0]
+        assert row["render"] == "html-document"
+        assert any("no Referer" in w for w in row["warnings"])
 
     def test_ytdlp_error_object_used_in_summary(self):
         # _process_url returns the _YtDlpError message in the error string
@@ -365,6 +403,84 @@ class TestEmbedVideosResponses:
         results = [{"error": err.message}]
         result = self._run(tool, ["https://a.example/v1"], mock_results=results)
         assert "HTTP Error 410" in result
+
+
+class TestUrlEmbedMode:
+    """embed_mode=url hands the site's own embed URL to the frontend."""
+
+    def _run(self, urls, results, *, emitter=None):
+        tool = Tools()
+        tool.valves = tool.Valves(embed_mode="url")
+        with patch("video_embedder._process_url", side_effect=results):
+            return tool, asyncio.run(tool.embed_videos(urls, __event_emitter__=emitter))
+
+    def test_emits_bare_url_embed(self):
+        events = []
+
+        async def emitter(event):
+            events.append(event)
+
+        _, out = self._run(
+            ["https://a.example/v1"],
+            [{"embed_url": "https://a.example/embed/1", "embed_html": "<div></div>"}],
+            emitter=emitter,
+        )
+        embeds = [e for e in events if e["type"] == "embeds"]
+        assert embeds[0]["data"]["embeds"] == ["https://a.example/embed/1"]
+        assert out["mode"] == "url"
+        assert out["results"][0]["render"] == "bare-url"
+        assert not any("no Referer" in w for w in out["results"][0]["warnings"])
+
+    def test_mixes_bare_urls_with_video_document(self):
+        events = []
+
+        async def emitter(event):
+            events.append(event)
+
+        _, out = self._run(
+            ["https://a.example/v1", "https://b.example/v2"],
+            [
+                {"embed_url": "https://a.example/embed/1", "embed_html": "<div></div>"},
+                {"embed_html": "<div class=\"player\"></div>", "metadata": {}},
+            ],
+            emitter=emitter,
+        )
+        embeds = [e for e in events if e["type"] == "embeds"][0]["data"]["embeds"]
+        assert embeds[0] == "https://a.example/embed/1"
+        assert embeds[1].startswith("<!DOCTYPE html>"), "video players stay in an HTML document"
+        assert [row["render"] for row in out["results"]] == ["bare-url", "html-document"]
+
+    def test_video_only_falls_back_to_html_response(self):
+        _, out = self._run(
+            ["https://b.example/v2"],
+            [{"embed_html": "<div class=\"player\"></div>", "metadata": {}}],
+        )
+        assert isinstance(out, tuple)
+        assert isinstance(out[0], HTMLResponse)
+
+    def test_all_failed_returns_summary_text(self):
+        _, out = self._run(["https://a.example/v1"], [{"error": "HTTP 403 Forbidden"}])
+        assert out.startswith("None of the 1 videos could be embedded:")
+
+    def test_youtube_fastpath_exposes_embed_url(self):
+        # A public, referrer-sensitive host: the safest canary for the A/B
+        # between srcdoc and bare-URL rendering. No yt-dlp, no network.
+        tool = Tools()
+        tool.valves = tool.Valves(embed_mode="url")
+        events = []
+
+        async def emitter(event):
+            events.append(event)
+
+        out = asyncio.run(
+            tool.embed_videos(
+                ["https://www.youtube.com/watch?v=hb5fsQyvFF4"], __event_emitter__=emitter
+            )
+        )
+        embeds = [e for e in events if e["type"] == "embeds"][0]["data"]["embeds"]
+        assert embeds == ["https://www.youtube.com/embed/hb5fsQyvFF4?rel=0"]
+        assert out["results"][0]["strategy"] == "iframe-fastpath"
+        assert out["results"][0]["render"] == "bare-url"
 
 
 # ─── Tests: yt-dlp error ────────────────────────────────────────────────

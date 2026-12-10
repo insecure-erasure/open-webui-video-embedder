@@ -1,10 +1,10 @@
 """
 title: Video Embedder
 author: Insecure Erasure
-description: Uses yt-dlp to extract video metadata from supported sites and returns a Rich UI embed (HTMLResponse) that Open WebUI renders inline.
+description: Uses yt-dlp (and a page-URL → embed-URL resolver) to extract video metadata from supported sites and returns a Rich UI embed that Open WebUI renders inline.
 required_open_webui_version: 0.5.0
 requirements: yt-dlp, httpx
-version: 0.4.0
+version: 0.5.0
 licence: MIT
 """
 
@@ -13,6 +13,9 @@ import html
 import logging
 import math
 import re
+from functools import partial
+from typing import Literal
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel
@@ -42,6 +45,9 @@ _HTTP_STATUS_MESSAGES = {
 
 # How long a stream HEAD check may take before we give up and embed anyway.
 _STREAM_CHECK_TIMEOUT = 5.0
+
+# How long the embed page probe (a GET, not a HEAD) may take.
+_PROBE_TIMEOUT = 8.0
 
 
 class _YtDlpError:
@@ -101,6 +107,178 @@ def _get_embed_url(extractor: str, video_id: str, webpage_url_domain: str | None
     """Return known embed URL for a site, or None."""
     builder = _EMBED_URLS.get(webpage_url_domain or "")
     return builder(video_id) if builder else None
+
+
+# ──────────────────────────────────────────────
+#  Page URL → embed URL (no yt-dlp)
+# ──────────────────────────────────────────────
+
+# Some hosts put everything the embed URL needs inside the page URL, so the
+# iframe can be built without yt-dlp — same idea as the YouTube fast-path.
+# This matters most for hosts whose extractor is unreliable or blocked: the
+# page still embeds correctly even when yt-dlp cannot read it.
+#
+# The id captured is the one the *embed* route expects, which is not always
+# the numeric id in the page URL (see the xvideos note).
+#
+# Verified against real pages (2026-12): xvideos, eporner.
+# Unverified, kept because a wrong id fails loudly (the probe below catches
+# the "200 + deleted video" body instead of shipping a dead frame):
+# xnxx, porntrex, ok.ru.
+_EMBED_RESOLVERS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    # xvideos page URLs carry a token and, on newer pages, a numeric id too:
+    #   /video.<token>/<numeric>/<slug>   →  embedframe/<token>
+    # The numeric id is NOT the embed id: /embedframe/<numeric> serves a
+    # "video deleted" page, so the token must win here.
+    (
+        "xvideos.com",
+        re.compile(r"/(?:video\.|video(?=[0-9])|embedframe/)(?P<id>[A-Za-z0-9]+)"),
+        "https://www.xvideos.com/embedframe/{id}",
+    ),
+    (
+        "eporner.com",
+        re.compile(r"/(?:video-|embed/)(?P<id>[A-Za-z0-9]+)"),
+        "https://www.eporner.com/embed/{id}/",
+    ),
+    (
+        "xnxx.com",
+        re.compile(r"/(?:video-|embedframe/)(?P<id>[A-Za-z0-9]+)"),
+        "https://www.xnxx.com/embedframe/{id}",
+    ),
+    (
+        "porntrex.com",
+        re.compile(r"/(?:video/|embed/)(?P<id>[0-9]+)"),
+        "https://www.porntrex.com/embed/{id}",
+    ),
+    (
+        "ok.ru",
+        re.compile(r"/(?:video/|videoembed/)(?P<id>[0-9]+)"),
+        "https://ok.ru/videoembed/{id}",
+    ),
+)
+
+
+def _resolve_embed_url(url: str) -> str | None:
+    """Build the embed URL from the page URL alone, or None if unknown."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    for suffix, pattern, template in _EMBED_RESOLVERS:
+        if host != suffix and not host.endswith("." + suffix):
+            continue
+        match = pattern.search(parts.path)
+        if match:
+            return template.format(id=match.group("id"))
+    return None
+
+
+# ──────────────────────────────────────────────
+#  Embed page probe (server-side reality check)
+# ──────────────────────────────────────────────
+
+# These hosts answer 200 for a video that no longer exists, so the status code
+# alone cannot tell a working embed from a dead one. The body can: a deleted
+# video is a small “deleted” page, while a real embed ships a player.
+#
+# Markers are matched lowercase against the first _PROBE_BODY_LIMIT chars.
+# `player_detected` is deliberately tri-state (True / False / None) because
+# some players are built by JS and leave no static marker at all — for those
+# hosts the honest answer is "cannot tell from here", not "broken".
+#
+# Only markers that actually distinguish a player page from an error page are
+# kept here. Bare `player` is NOT one of them: an invalid ok.ru embed serves
+# 33 KB containing the word once, so matching it would turn a dead page into
+# a confident "player detected".
+_PROBE_PLAYER_MARKERS = (
+    "<video",
+    ".mp4",
+    "video-js",
+    "videojs",
+    "kt_player",
+    "flashvars",
+    "jwplayer",
+    "flowplayer",
+)
+
+_PROBE_DEAD_MARKERS = (
+    "has been deleted",
+    "embed404",
+    "video not found",
+    "video is unavailable",
+    "video is not available",
+)
+
+# Enough to cover any embed page, small enough that a hostile response cannot
+# exhaust memory.
+_PROBE_BODY_LIMIT = 512_000
+
+# A browser UA is required: several hosts serve 403 to a bare httpx/curl UA
+# while serving the same page normally to a browser-shaped client.
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+)
+
+
+def _fetch_embed_page(url: str) -> tuple[int | None, str, str]:
+    """GET the embed page. Returns (status, final_url, body); status None on failure."""
+    try:
+        with httpx.Client(
+            timeout=_PROBE_TIMEOUT,
+            follow_redirects=True,
+            headers={"User-Agent": _BROWSER_UA},
+        ) as client:
+            response = client.get(url)
+            return response.status_code, str(response.url), response.text[:_PROBE_BODY_LIMIT]
+    except Exception as e:
+        logger.debug(f"embed probe failed for {url}: {e}")
+        return None, url, ""
+
+
+def _classify_embed_page(status: int | None, body: str) -> dict:
+    """Pure: decide what the fetched embed page proves. No network.
+
+    Returns http_status, player_detected (True/False/None) and warnings.
+    """
+    warnings: list[str] = []
+    if status is None:
+        return {
+            "http_status": None,
+            "player_detected": None,
+            "warnings": ["embed page check failed (network, DNS or timeout)"],
+        }
+
+    lowered = body.lower()
+    player: bool | None
+    if any(marker in lowered for marker in _PROBE_DEAD_MARKERS):
+        player = False
+        warnings.append("embed page reports the video is unavailable")
+    elif not 200 <= status < 300:
+        player = False
+    elif any(marker in lowered for marker in _PROBE_PLAYER_MARKERS):
+        player = True
+    else:
+        player = None
+        warnings.append("no player marker in the static HTML (player may be built by JS)")
+
+    return {"http_status": status, "player_detected": player, "warnings": warnings}
+
+
+def _probe_embed(embed_url: str) -> dict:
+    """Fetch the embed page and report what the server actually served.
+
+    Server-side only: this proves the embed URL responds with a player, NOT
+    that playback works in the browser (sandbox flags, DRM, signed URLs and
+    geo-blocking all happen later, on the client).
+    """
+    status, final_url, body = _fetch_embed_page(embed_url)
+    probe = _classify_embed_page(status, body)
+    probe["final_url"] = final_url
+    if final_url and final_url != embed_url:
+        probe["warnings"].append(f"embed page redirected to {final_url}")
+    return probe
 
 
 # ──────────────────────────────────────────────
@@ -336,10 +514,14 @@ fit();
 #  Main embedding logic
 # ──────────────────────────────────────────────
 
-def _process_url(url: str) -> dict:
+def _process_url(url: str, probe: bool = True) -> dict:
     """
     Process a video URL and return:
       - embed_html: ready-to-use `.player` HTML fragment
+      - embed_url: the iframe target, when the embed is a site page (lets the
+        caller render it as a bare URL instead of HTML — see embed_videos)
+      - strategy: how the embed was built, for diagnostics
+      - probe: what the server served for the embed page (when probed)
       - metadata: dict with video info
       - error: message if failed
     """
@@ -354,6 +536,10 @@ def _process_url(url: str) -> dict:
         embed_url = f"https://www.youtube.com/embed/{yt_id}?rel=0"
         return {
             "embed_html": _build_iframe_html(embed_url, title="YouTube video", width=1920, height=1080),
+            # Exposed so `embed_mode=url` can render it as a bare URL too: a
+            # public host is the safest A/B for the referrer question.
+            "embed_url": embed_url,
+            "strategy": "iframe-fastpath",
             "metadata": {
                 "title": f"YouTube video {yt_id}",
                 "webpage_url": url,
@@ -361,11 +547,18 @@ def _process_url(url: str) -> dict:
             },
         }
 
+    # Hosts whose page URL already contains the embed id: build the iframe
+    # without yt-dlp. This is the only path that can still embed when the
+    # extractor is blocked or rate-limited.
+    resolved = _resolve_embed_url(url)
+    if resolved:
+        return _process_resolved_embed(url, resolved, probe)
+
     data, err = _run_ytdlp([url])
     if data is None:
         status = getattr(err, "http_status", None)
         fallback = getattr(err, "message", err) or "Could not extract info from URL"
-        return {"error": _http_error_message(status, fallback)}
+        return {"error": _http_error_message(status, fallback), "strategy": "yt-dlp"}
 
     extractor = data.get("extractor", "")
     video_id = data.get("id", "")
@@ -384,7 +577,9 @@ def _process_url(url: str) -> dict:
         # errors, and the stream URL is not what we render — no HEAD check.
         embed_html = _build_iframe_html(iframe_url, title, width=w, height=h)
         stream_url = _get_best_direct_mp4(data) or data.get("url")
+        embed_url, strategy = iframe_url, "iframe-yt-dlp"
     else:
+        embed_url, strategy = None, "video"
         direct_mp4 = _get_best_direct_mp4(data)
         if direct_mp4:
             embed_html = _build_video_html(direct_mp4, width=w, height=h)
@@ -405,7 +600,10 @@ def _process_url(url: str) -> dict:
         if embed_html and stream_url:
             stream_status = _verify_stream(stream_url)
             if stream_status in _HTTP_STATUS_MESSAGES:
-                return {"error": _http_error_message(stream_status, "video stream unavailable")}
+                return {
+                    "error": _http_error_message(stream_status, "video stream unavailable"),
+                    "strategy": "video",
+                }
 
     metadata = {
         "title": data.get("title", "?"),
@@ -413,7 +611,45 @@ def _process_url(url: str) -> dict:
         "stream_url": stream_url,
     }
 
-    return {"embed_html": embed_html, "metadata": metadata}
+    return {"embed_html": embed_html, "embed_url": embed_url, "strategy": strategy, "metadata": metadata}
+
+
+def _process_resolved_embed(url: str, embed_url: str, probe: bool) -> dict:
+    """Embed path for hosts resolved from the page URL (no yt-dlp metadata).
+
+    No title and no dimensions are available on this path, so the player gets
+    the 16/9 default; the point is that it works when the extractor does not.
+
+    There is deliberately no fall-through to yt-dlp: the value of this path is
+    working when yt-dlp is blocked, and falling back would silently restore
+    that dependency for the hosts that need it least.
+    """
+    probe_info: dict | None = None
+    if probe:
+        probe_info = _probe_embed(embed_url)
+        status = probe_info["http_status"]
+        if status in _HTTP_STATUS_MESSAGES:
+            return {
+                "error": _http_error_message(status, "embed page rejected the request"),
+                "embed_url": embed_url,
+                "strategy": "iframe-resolved",
+                "probe": probe_info,
+            }
+        if probe_info["player_detected"] is False:
+            return {
+                "error": "embed page reports no playable video",
+                "embed_url": embed_url,
+                "strategy": "iframe-resolved",
+                "probe": probe_info,
+            }
+
+    return {
+        "embed_html": _build_iframe_html(embed_url),
+        "embed_url": embed_url,
+        "strategy": "iframe-resolved",
+        "probe": probe_info,
+        "metadata": {"title": "", "webpage_url": url, "stream_url": None},
+    }
 
 
 # ──────────────────────────────────────────────
@@ -422,16 +658,56 @@ def _process_url(url: str) -> dict:
 
 class Tools:
     class Valves(BaseModel):
-        pass
+        embed_mode: Literal["srcdoc", "url"] = "srcdoc"
+        """How the embed reaches the browser.
+
+        srcdoc — the player document is inlined as HTML (current behaviour):
+                 full control over sizing/stacking, but Open WebUI renders it
+                 via `srcdoc`, so the embed page is fetched with no Referer and
+                 an opaque origin.
+        url    — the iframe src is the site's own embed URL (a real
+                 navigation): the embed page sends the site's own Referer and
+                 keeps its normal origin, at the cost of Open WebUI's default
+                 ~150px frame height (a tool cannot size a URL embed).
+        """
+
+        diagnostics: bool = True
+        """Return `(HTMLResponse, report)` so the LLM gets the real per-URL
+        outcome instead of the middleware's generic 'success' message.
+
+        Requires Open WebUI support for `(HTMLResponse, context)` tuples. On
+        an older build the embed disappears — set this to false to fall back
+        to the bare `HTMLResponse` (and the generic success message).
+        """
+
+        probe_embeds: bool = True
+        """GET the embed page before embedding it (resolver path only).
+
+        Catches the case that matters: hosts that answer `200` with a
+        "video deleted" page. Costs one request per URL.
+        """
 
     class UserValves(BaseModel):
         pass
+
+    def __init__(self):
+        self.valves = self.Valves()
 
     async def _emit_status(self, __event_emitter__, description: str, done: bool = False):
         if __event_emitter__:
             await __event_emitter__(
                 {"type": "status", "data": {"description": description, "done": done}}
             )
+
+    async def _emit_embeds(self, __event_emitter__, embeds: list[str]):
+        """Hand bare-URL embeds to the frontend.
+
+        `message.embeds` is replaced wholesale by this event, so it must carry
+        every embed for the message in one go (and must not be combined with
+        returning an HTMLResponse, whose own embed event would replace it).
+        """
+        if __event_emitter__:
+            await __event_emitter__({"type": "embeds", "data": {"embeds": embeds}})
 
     async def embed_videos(
         self,
@@ -457,6 +733,7 @@ class Tools:
         if not urls:
             return "embed_videos: no URLs provided"
 
+        mode = self.valves.embed_mode
         loop = asyncio.get_event_loop()
         results = []
 
@@ -465,10 +742,15 @@ class Tools:
                 __event_emitter__,
                 f"[{i}/{len(urls)}] Extracting: {url[:80]}..."
             )
-            result = await loop.run_in_executor(None, _process_url, url)
+            result = await loop.run_in_executor(
+                None, partial(_process_url, url, self.valves.probe_embeds)
+            )
             results.append(result)
 
-        embeds = []
+        # Bare URLs are only possible when the embed is a site page; `<video>`
+        # players (direct MP4/HLS) must stay in the HTML document either way.
+        url_embeds: list[str] = []
+        html_players: list[str] = []
         failures: list[tuple[int, str, str]] = []
         for i, (url, r) in enumerate(zip(urls, results), 1):
             if "error" in r:
@@ -476,33 +758,104 @@ class Tools:
                 failures.append((i, url, reason))
                 await self._emit_status(__event_emitter__, f"Skipped video {i} ({url[:60]}): {reason}")
                 continue
+            if mode == "url" and r.get("embed_url"):
+                url_embeds.append(r["embed_url"])
+                continue
             embed_html = r.get("embed_html", "")
             if not embed_html:
                 reason = "no playable format"
                 failures.append((i, url, reason))
                 await self._emit_status(__event_emitter__, f"Skipped video {i} ({url[:60]}): {reason}")
                 continue
-            embeds.append(embed_html)
+            html_players.append(embed_html)
 
-        if not embeds:
+        report = self._build_report(urls, results, mode)
+
+        if not url_embeds and not html_players:
             summary = self._build_failure_summary(urls, failures)
             await self._emit_status(__event_emitter__, "None of the videos could be embedded", done=True)
             return summary
 
-        if failures:
+        skipped = f"; skipped {len(failures)}: " + "; ".join(
+            f"video {i}: {reason}" for i, _, reason in failures
+        ) if failures else ""
+
+        if url_embeds:
+            embeds = list(url_embeds)
+            if html_players:
+                embeds.append(_build_player_document(html_players))
+            await self._emit_embeds(__event_emitter__, embeds)
             await self._emit_status(
                 __event_emitter__,
-                f"Embedded {len(embeds)} of {len(urls)} videos; skipped {len(failures)}: "
-                + "; ".join(f"video {i}: {reason}" for i, _, reason in failures),
+                f"Embedded {len(embeds)} of {len(urls)} videos as site players" + skipped,
                 done=True,
             )
-        else:
-            await self._emit_status(
-                __event_emitter__, f"Embedded {len(embeds)} of {len(urls)} videos", done=True
-            )
+            return report
 
-        document = _build_player_document(embeds)
-        return HTMLResponse(content=document, headers={"Content-Disposition": "inline"})
+        document = _build_player_document(html_players)
+        await self._emit_status(
+            __event_emitter__,
+            f"Embedded {len(html_players)} of {len(urls)} videos" + skipped,
+            done=True,
+        )
+        response = HTMLResponse(content=document, headers={"Content-Disposition": "inline"})
+        if self.valves.diagnostics:
+            return response, report
+        return response
+
+    @staticmethod
+    def _build_report(urls: list[str], results: list[dict], mode: str) -> dict:
+        """Per-URL outcome the LLM can act on, instead of a blind 'success'."""
+        rows = []
+        for url, r in zip(urls, results):
+            probe = r.get("probe") or {}
+            bare_url = mode == "url" and bool(r.get("embed_url"))
+            row = {
+                "url": url,
+                "strategy": r.get("strategy", "unknown"),
+                "render": "bare-url" if bare_url else "html-document",
+            }
+            if r.get("embed_url"):
+                row["embed_url"] = r["embed_url"]
+            if probe:
+                row["http_status"] = probe.get("http_status")
+                row["player_detected"] = probe.get("player_detected")
+                if probe.get("final_url") and probe.get("final_url") != r.get("embed_url"):
+                    row["final_url"] = probe["final_url"]
+            if "error" in r:
+                row["status"] = "failed"
+                row["error"] = r["error"]
+            elif r.get("embed_url") or r.get("embed_html"):
+                row["status"] = "ok"
+            else:
+                row["status"] = "failed"
+                row["error"] = "no playable format"
+
+            warnings = list(probe.get("warnings") or [])
+            if not bare_url:
+                warnings.append(
+                    "html-document render: the browser sends no Referer when the embed page is loaded"
+                )
+            row["warnings"] = warnings
+            rows.append(row)
+
+        statuses = [row["status"] for row in rows]
+        if all(s == "ok" for s in statuses):
+            status = "ok"
+        elif all(s == "failed" for s in statuses):
+            status = "failed"
+        else:
+            status = "partial"
+
+        return {
+            "status": status,
+            "mode": mode,
+            "results": rows,
+            "note": (
+                "http_status and player_detected describe the embed page as served to the "
+                "server, not the player rendered in the browser: playback is not verified here."
+            ),
+        }
 
     @staticmethod
     def _build_failure_summary(urls: list[str], failures: list[tuple[int, str, str]]) -> str:
