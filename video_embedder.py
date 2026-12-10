@@ -4,7 +4,7 @@ author: Insecure Erasure
 description: Uses yt-dlp (and a page-URL → embed-URL resolver) to extract video metadata from supported sites and returns a Rich UI embed that Open WebUI renders inline.
 required_open_webui_version: 0.5.0
 requirements: yt-dlp, httpx
-version: 0.5.9
+version: 0.6.0
 licence: MIT
 """
 
@@ -1165,6 +1165,12 @@ class Tools:
                 row["render_required"] = r["render_required"]
             if r.get("embed_url"):
                 row["embed_url"] = r["embed_url"]
+            # For <video> embeds the iframe URL is null, so without this the
+            # report gives no way to test the source on its own: paste it in a
+            # tab and the CDN is separated from the render in one step.
+            stream_url = (r.get("metadata") or {}).get("stream_url")
+            if stream_url and not r.get("embed_url"):
+                row["stream_url"] = stream_url
             if probe:
                 row["http_status"] = probe.get("http_status")
                 row["player_detected"] = probe.get("player_detected")

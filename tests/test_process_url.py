@@ -387,6 +387,20 @@ class TestEmbedVideosResponses:
         result = self._run(tool, ["https://a.example/v1"], mock_results=results)
         assert isinstance(result, HTMLResponse)
 
+    def test_report_exposes_the_stream_url_for_video_embeds(self):
+        # <video> embeds have no iframe URL: the report must still give the
+        # source so it can be opened on its own (CDN vs render).
+        tool = Tools()
+        results = [{
+            "embed_html": "<div class=\"player\"></div>",
+            "embed_url": None,
+            "strategy": "video-resolved",
+            "metadata": {"stream_url": "https://cdn.example/v.mp4?secure=abc"},
+        }]
+        result = self._run(tool, ["https://a.example/v1"], mock_results=results)
+        _, report = result
+        assert report["results"][0]["stream_url"] == "https://cdn.example/v.mp4?secure=abc"
+
     def test_report_flags_html_document_as_referrerless(self):
         tool = Tools()
         results = [{"embed_url": "https://a.example/embed/1", "embed_html": "<div></div>"}]
